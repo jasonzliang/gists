@@ -147,14 +147,14 @@ active_service(){ local iface svc=""; iface=$(route -n get default 2>/dev/null |
   [ -n "$iface" ] && svc=$(networksetup -listnetworkserviceorder | awk -v d="$iface" '/^\([0-9]+\) /{n=$0; sub(/^\([0-9]+\) /,"",n)} index($0,"Device: " d ")"){print n; exit}')
   echo "${svc:-Wi-Fi}"; }
 ZOOM_CIDRS="3.7.35.0/25 3.235.82.0/23 3.235.96.26/31 3.235.96.158/31 15.220.80.0/24 15.220.81.0/25 18.254.23.128/25 18.254.61.0/25 20.203.158.80/28 20.203.190.192/26 52.61.100.128/25 64.211.144.0/24 64.224.32.0/19 69.174.110.0/23 101.36.167.0/24 101.36.170.0/23 103.122.166.0/23 111.33.115.0/25 111.33.181.0/25 115.110.154.192/26 115.114.56.192/26 115.114.115.0/26 115.114.131.0/26 121.244.146.0/27 134.224.0.0/16 137.66.128.0/17 144.195.0.0/16 147.124.96.0/19 149.137.0.0/17 156.45.0.0/17 159.124.0.0/16 160.1.56.128/25 161.199.136.0/22 162.12.232.0/22 162.255.36.0/22 166.108.64.0/18 168.140.0.0/17 170.114.0.0/16 173.231.80.0/20 192.204.12.0/23 198.251.128.0/17 203.200.219.128/27 204.80.104.0/21 206.247.0.0/16 221.122.63.0/24 221.122.64.0/24 221.122.88.64/27 221.122.88.128/25 221.122.89.128/25 221.123.139.192/27 2407:30c0::/32"
-zoom_pf_on(){ # On client Macs, block direct (un-proxied) Zoom media so Zoom immediately routes media through the HTTPS proxy tunnel
+zoom_pf_on(){ # client Macs only: refuse DIRECT Zoom media (to Zoom's published ranges) so Zoom falls back to the HTTPS proxy -> tunnel at once
   ! is_server && sudo -n true 2>/dev/null || return 0
   sudo -n pfctl -a com.apple/xray-vpn -f - >/dev/null 2>&1 <<PF
 table <zoom_mmr> const { $ZOOM_CIDRS }
-block return out quick proto { tcp, udp } from any to any port { 3478, 3479, 8801:8810 }
-block return out quick proto { tcp, udp } from any to <zoom_mmr> port 443
+block return out quick proto { tcp, udp } from any to <zoom_mmr> port { 443, 3478, 3479, 8801:8810 }
 PF
-  sudo -n pfctl -e >/dev/null 2>&1 || true; }
+  sudo -n pfctl -e >/dev/null 2>&1; return 0; }
+zoom_pf_is_on(){ sudo -n pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' && sudo -n pfctl -a com.apple/xray-vpn -sr 2>/dev/null | grep -q '^block'; }
 zoom_pf_off(){ sudo -n true 2>/dev/null && sudo -n pfctl -a com.apple/xray-vpn -F all >/dev/null 2>&1 || true; }
 proxy_on(){ # SOCKS for most apps + HTTP/HTTPS for apps that only honour web proxies (Zoom documents HTTPS proxies only)
   local svc; svc=$(active_service)
@@ -181,21 +181,19 @@ link_pick(){ local w="${1:-}"; [ -n "$w" ] || { [ "$CFT" = true ] && w=cloudflar
 write_client(){ # $1 address  $2 port  $3 reality|ws
   mkdir -p "$CFG_DIR" "$(dirname "$LOG")"; umask 077
   local users stream
-  if [ "$3" = ws ]; then users="[{\"id\": \"$UUID\", \"encryption\": \"none\"}]"; stream="{\"network\": \"ws\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"$CFT_HOST\", \"fingerprint\": \"$FP\"}, \"wsSettings\": {\"path\": \"$CFT_PATH\", \"host\": \"$CFT_HOST\", \"heartbeatPeriod\": 30}, \"sockopt\": {\"tcpNoDelay\": true, \"tcpKeepAliveInterval\": 30}}"
-  else users="[{\"id\": \"$UUID\", \"encryption\": \"none\", \"flow\": \"xtls-rprx-vision\"}]"; stream="{\"network\": \"tcp\", \"security\": \"reality\", \"realitySettings\": {\"serverName\": \"$SNI\", \"fingerprint\": \"$FP\", \"publicKey\": \"$PUBLIC_KEY\", \"shortId\": \"$SHORT_ID\", \"spiderX\": \"/\"}, \"sockopt\": {\"tcpNoDelay\": true, \"tcpKeepAliveInterval\": 30}}"; fi
+  if [ "$3" = ws ]; then users="[{\"id\": \"$UUID\", \"encryption\": \"none\"}]"; stream="{\"network\": \"ws\", \"security\": \"tls\", \"tlsSettings\": {\"serverName\": \"$CFT_HOST\", \"fingerprint\": \"$FP\"}, \"wsSettings\": {\"path\": \"$CFT_PATH\", \"host\": \"$CFT_HOST\", \"heartbeatPeriod\": 30}, \"sockopt\": {\"tcpKeepAliveInterval\": 30}}"
+  else users="[{\"id\": \"$UUID\", \"encryption\": \"none\", \"flow\": \"xtls-rprx-vision\"}]"; stream="{\"network\": \"tcp\", \"security\": \"reality\", \"realitySettings\": {\"serverName\": \"$SNI\", \"fingerprint\": \"$FP\", \"publicKey\": \"$PUBLIC_KEY\", \"shortId\": \"$SHORT_ID\", \"spiderX\": \"/\"}, \"sockopt\": {\"tcpKeepAliveInterval\": 30}}"; fi
   cat > "$CLIENT" <<JSON
 {
   "log": {"loglevel": "warning", "access": "$ALOG", "error": "$LOG"},
   "inbounds": [
     {"tag": "socks", "listen": "127.0.0.1", "port": $SOCKS_PORT, "protocol": "socks", "settings": {"udp": true},
-     "streamSettings": {"sockopt": {"tcpNoDelay": true}},
      "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}},
-    {"tag": "http", "listen": "127.0.0.1", "port": $HTTP_PORT, "protocol": "http",
-     "streamSettings": {"sockopt": {"tcpNoDelay": true}}}
+    {"tag": "http", "listen": "127.0.0.1", "port": $HTTP_PORT, "protocol": "http"}
   ],
   "outbounds": [
     {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "$1", "port": $2, "users": $users}]}, "streamSettings": $stream},
-    {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"tcpNoDelay": true}}},
+    {"tag": "direct", "protocol": "freedom"},
     {"tag": "block", "protocol": "blackhole"}
   ],
   "routing": {"domainStrategy": "AsIs", "rules": [
@@ -240,6 +238,7 @@ client_status(){
     echo "  connection  : $(cat "$STATE"), since $since"
     ip=$(where_ip "$SOCKS_PORT"); echo "  exit IP     : ${ip:-no reply through the VPN; the server may be down (check: xray-vpn server)}   (what websites see)"
     if proxy_is_on; then echo "  apps        : all apps are routed through the VPN (system proxy -> SOCKS5 127.0.0.1:$SOCKS_PORT, HTTP 127.0.0.1:$HTTP_PORT)"
+      if ! is_server && sudo -n true 2>/dev/null; then if zoom_pf_is_on; then echo "  Zoom        : media forced through the VPN (direct Zoom blocked)"; else echo "  Zoom        : media may go direct (lost after a reboot)   (to re-apply: xray-vpn proxy on)"; fi; fi
     else echo "  apps        : NOT routed; only programs pointed at SOCKS5 127.0.0.1:$SOCKS_PORT or HTTP 127.0.0.1:$HTTP_PORT use the VPN   (route all: xray-vpn proxy on)"; fi
   else
     echo "VPN is OFF: this Mac uses the internet directly.                              (to connect: xray-vpn on)"
@@ -292,7 +291,7 @@ srv_write_config(){ # Xray-core server JSON generated from config.toml; 0 = writ
   local TD T CIN=""; TD=$(mktemp -d); T="$TD/config.json"
   [ "$CFT" = true ] && CIN=",
     {\"tag\": \"vless-cloudflare\", \"listen\": \"127.0.0.1\", \"port\": $CFT_LOCAL, \"protocol\": \"vless\", \"settings\": {\"clients\": [{\"id\": \"$UUID\", \"email\": \"jason-cloudflare\"}], \"decryption\": \"none\"},
-     \"streamSettings\": {\"network\": \"ws\", \"wsSettings\": {\"path\": \"$CFT_PATH\", \"heartbeatPeriod\": 30}, \"sockopt\": {\"tcpNoDelay\": true, \"tcpKeepAliveInterval\": 30, \"trustedXForwardedFor\": [\"CF-Connecting-IP\", \"X-Forwarded-For\"]}}, \"sniffing\": {\"enabled\": true, \"destOverride\": [\"http\", \"tls\", \"quic\"], \"routeOnly\": true}}"
+     \"streamSettings\": {\"network\": \"ws\", \"wsSettings\": {\"path\": \"$CFT_PATH\", \"heartbeatPeriod\": 30}, \"sockopt\": {\"tcpKeepAliveInterval\": 30, \"trustedXForwardedFor\": [\"CF-Connecting-IP\", \"X-Forwarded-For\"]}}, \"sniffing\": {\"enabled\": true, \"destOverride\": [\"http\", \"tls\", \"quic\"], \"routeOnly\": true}}"
   cat > "$T" <<JSON
 {
   "log": {"loglevel": "$LOGLEVEL", "access": "$SRV_ALOG", "error": "$SRV_ELOG"},
@@ -301,10 +300,10 @@ srv_write_config(){ # Xray-core server JSON generated from config.toml; 0 = writ
      "settings": {"clients": [{"id": "$UUID", "flow": "xtls-rprx-vision", "email": "jason"}], "decryption": "none"},
      "streamSettings": {"network": "tcp", "security": "reality",
        "realitySettings": {"show": false, "dest": "$SNI:443", "xver": 0, "serverNames": ["$SNI"], "privateKey": "$PRIVATE_KEY", "shortIds": ["$SHORT_ID"]},
-       "sockopt": {"tcpNoDelay": true, "tcpKeepAliveInterval": 30}},
+       "sockopt": {"tcpKeepAliveInterval": 30}},
      "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}}$CIN
   ],
-  "outbounds": [{"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"tcpNoDelay": true, "tcpKeepAliveInterval": 30}}}, {"tag": "block", "protocol": "blackhole"}],
+  "outbounds": [{"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"tcpKeepAliveInterval": 30}}}, {"tag": "block", "protocol": "blackhole"}],
   "routing": {"domainStrategy": "IPIfNonMatch", "rules": [{"type": "field", "ip": ["geoip:private"], "outboundTag": "block"}]}
 }
 JSON
