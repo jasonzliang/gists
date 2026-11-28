@@ -275,9 +275,9 @@ fw_allow(){ # the macOS application firewall must allow the REAL xray binary (th
     if can_sudo; then sudo -n $FW --add "$RB" >/dev/null 2>&1; sudo -n $FW --unblockapp "$RB" >/dev/null 2>&1 && ok "firewall allows $RB"
     else info "firewall: run once with sudo:  sudo $FW --add $RB && sudo $FW --unblockapp $RB"; fi
   else bad "Xray-core binary not found under $BREW/Cellar/xray (brew install xray?)"; fi; }
-nosleep_ok(){ pmset -g 2>/dev/null | awk '$1=="SleepDisabled"{ok=($2==1)} $1=="sleep"{s=$2} END{exit !(ok && s==0)}'; }
-nosleep_on(){ if can_sudo; then sudo -n /usr/bin/pmset -c sleep 0 disksleep 0 standby 0 tcpkeepalive 1 womp 1 >/dev/null 2>&1; sudo -n /usr/bin/pmset -a disablesleep 1 >/dev/null 2>&1 && ok "sleep disabled while server is on (pmset disablesleep=1)"; else info "sleep: run once with sudo:  sudo pmset -c sleep 0 disksleep 0 && sudo pmset -a disablesleep 1"; fi; }
-nosleep_off(){ can_sudo && sudo -n /usr/bin/pmset -c sleep 10 disksleep 10 >/dev/null 2>&1 && sudo -n /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1 && ok "normal sleep restored (pmset disablesleep=0, sleep=10)" || true; }
+nosleep_ok(){ [ "$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2}')" != 1 ] && [ "$(pmset -g custom 2>/dev/null | awk '/^AC Power:/{a=1} a && $1=="sleep"{print $2; exit}')" = 0 ]; }
+nosleep_on(){ if can_sudo; then sudo -n /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1; sudo -n /usr/bin/pmset -c sleep 0 disksleep 0 standby 0 tcpkeepalive 1 womp 1 >/dev/null 2>&1 && ok "awake on AC power (battery sleep normal)"; else info "sleep: run once with sudo:  sudo pmset -c sleep 0 disksleep 0"; fi; }
+nosleep_off(){ can_sudo && sudo -n /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1 && sudo -n /usr/bin/pmset -c sleep 10 disksleep 10 >/dev/null 2>&1 && ok "normal AC sleep restored (sleep=10)" || true; }
 install_deps(){ # install [server]
   local role="${1:-client}" pkgs="xray qrencode" pk self rc added=""
   [ "$role" = server ] && pkgs="$pkgs cloudflared"
@@ -346,7 +346,7 @@ cfd_plist_text(){ cat <<PL
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$CFD_LABEL</string>
-  <key>ProgramArguments</key><array><string>/usr/bin/caffeinate</string><string>-is</string><string>$CFD_BIN</string><string>tunnel</string><string>--no-autoupdate</string><string>run</string></array>
+  <key>ProgramArguments</key><array><string>/usr/bin/caffeinate</string><string>-s</string><string>$CFD_BIN</string><string>tunnel</string><string>--no-autoupdate</string><string>run</string></array>
   <key>EnvironmentVariables</key><dict><key>TUNNEL_TOKEN</key><string>$1</string></dict>
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$CFD_LOG</string><key>StandardErrorPath</key><string>$CFD_LOG</string>
@@ -466,14 +466,14 @@ server(){
       if [ "$CFT" = true ]; then is_loaded "$CFD_LABEL" && pgrep -x cloudflared >/dev/null && echo "  Cloudflare  : online — https://$CFT_HOST (reachable from anywhere; no router setup needed)" || echo "  Cloudflare  : connector NOT running   (to repair: xray-vpn server on)"
       else echo "  Cloudflare  : off   (to enable: xray-vpn server cloudflare on)"; fi
       if [ "$DIRECT" = true ]; then echo "  Direct path : on — $HOST:$PUBLIC_PORT -> this Mac:$PORT (needs the router to forward $PUBLIC_PORT; DNS: $(tail -1 "$DDNS_LOG" 2>/dev/null | cut -d' ' -f2-))"; else echo "  Direct path : off   (optional; needs a router port forward; to enable: xray-vpn server direct on <host>)"; fi
-      if [ $up = true ]; then nosleep_ok && echo "  Sleep       : disabled (stays awake even with the lid closed)" || echo "  Sleep       : NOT disabled   (to fix: xray-vpn server on)"; fi ;;
+      if [ $up = true ]; then nosleep_ok && echo "  Sleep       : awake on AC power (sleeps normally on battery)" || echo "  Sleep       : NOT configured   (to fix: xray-vpn server on)"; fi ;;
     log)  tail -n "${2:-30}" "$SRV_ELOG" ;;
     ddns) ddns "${2:-}" ;;
     fix)  is_loaded "$CFD_LABEL" && { stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; }; srv_apply; exit $FAILED ;;
     test)
       "$XRAY_BIN" run -test -config "$SRV_CFG" >/dev/null 2>&1 && ok "server config valid" || bad "server config invalid: $("$XRAY_BIN" run -test -config "$SRV_CFG" 2>&1 | tail -1)"
       listening "$PORT" && ok "listening on port $PORT" || bad "nothing listening on $PORT (xray-vpn server on)"
-      nosleep_ok && ok "sleep disabled on server (SleepDisabled=1)" || bad "server can still sleep (run: xray-vpn server on)"
+      nosleep_ok && ok "awake on AC power, normal sleep on battery" || bad "AC/battery sleep settings not applied (run: xray-vpn server on)"
       local CN IP DNS R H; CN=$(decoy_cn 127.0.0.1 "$PORT"); [ "$CN" = "$SNI" ] && ok "decoy shows $CN certificate" || bad "decoy certificate is '$CN', expected $SNI"
       srv_selftest
       if [ "$CFT" = true ]; then
