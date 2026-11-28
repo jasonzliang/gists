@@ -55,7 +55,7 @@ LABEL=com.jason.xray-vpn; PLIST="$AGENT_DIR/$LABEL.plist"
 CFD_LABEL=com.jason.xray-cloudflared; CFD_PLIST="$AGENT_DIR/$CFD_LABEL.plist"; CFD_LOG="$BREW/var/log/cloudflared.log"
 DDNS_LABEL=com.jason.cf-ddns; DDNS_PLIST="$AGENT_DIR/$DDNS_LABEL.plist"; DDNS_LOG="$BREW/var/log/cf-ddns.log"
 LOGIN_LABEL=com.jason.xray-login; LOGIN_PLIST="$LOGIN_AGENTS/$LOGIN_LABEL.plist"   # one-shot at login, only while autostart is off
-SAVED="$CFG_DIR/services.saved"; PMSET_SAVED="$CFG_DIR/pmset.saved"  # what `services off` / `nosleep_on` changed, to restore later
+SAVED="$CFG_DIR/services.saved"                                      # what `services off` stopped, for `services on`
 LOG="$HOME/Library/Logs/xray-client.log"; ALOG="$HOME/Library/Logs/xray-access.log"
 SRV_CFG="$BREW/etc/xray/config.json"; SRV_ELOG="$BREW/var/log/xray-error.log"; SRV_ALOG="$BREW/var/log/xray-access.log"
 CFB="https://api.cloudflare.com/client/v4"
@@ -64,11 +64,11 @@ FAILED=0; ok(){ echo "  ok   $*"; }; bad(){ echo "  FAIL $*"; FAILED=1; }; info(
 LOCK="$CFG_DIR/.lock"
 lock(){ local i=0; mkdir -p "$CFG_DIR"
   until mkdir "$LOCK" 2>/dev/null; do
-    if [ -f "$LOCK/pid" ] && ! kill -0 "$(cat "$LOCK/pid" 2>/dev/null)" 2>/dev/null; then rm -rf "$LOCK"; continue; fi
-    if [ ! -f "$LOCK/pid" ] && [ $i -ge 5 ]; then rm -rf "$LOCK"; continue; fi
+    if [ $i -ge 1 ] && ! kill -0 "$(cat "$LOCK/pid" 2>/dev/null)" 2>/dev/null; then rm -rf "$LOCK"; continue; fi
     i=$((i+1)); [ $i -gt 150 ] && die "another xray-vpn command is still running (lock: $LOCK)"; sleep 0.2
   done; echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT; trap 'exit 130' INT TERM; }
-ts(){ local b; for b in /Applications/Tailscale.app/Contents/MacOS/Tailscale "$(command -v tailscale 2>/dev/null)"; do [ -n "$b" ] && [ -x "$b" ] && { "$b" "$@"; return; }; done; return 127; }
+listening(){ lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; }
+ts(){ local b; for b in /Applications/Tailscale.app/Contents/MacOS/Tailscale "$(command -v tailscale 2>/dev/null)"; do [ -x "$b" ] && { "$b" "$@"; return; }; done; return 127; }
 py(){ python3 -c "import sys,json
 d=json.load(sys.stdin)
 $1" "${@:2}" 2>/dev/null; }
@@ -101,7 +101,7 @@ load_conf(){
   PRIVATE_KEY="${CFG_auth_private_key:-}"; PUBLIC_KEY="${CFG_auth_public_key:-}"; SHORT_ID="${CFG_auth_short_id:-$(derive sid:)}"
   HOST="${CFG_server_host:-}"; PUBLIC_PORT="${CFG_server_public_port:-443}"; PORT="${CFG_server_port:-8443}"; SNI="${CFG_server_sni:-www.apple.com}"
   LAN_HOST="${CFG_server_lan_host:-}"; SERVER_SSH="${CFG_server_ssh:-jason-mbp}"
-  LOGLEVEL="${CFG_server_loglevel:-warning}"; LOGLEVEL="${LOGLEVEL#\\\"}"; LOGLEVEL="${LOGLEVEL%\\\"}"
+  LOGLEVEL="${CFG_server_loglevel:-warning}"
   case "$LOGLEVEL" in debug|info|warning|error|none) ;; *) die "$CONF: server.loglevel must be debug|info|warning|error|none (got '$LOGLEVEL')";; esac
   CF_API="${CFG_cloudflare_api_token:-}"; CFT_HOST="${CFG_cloudflare_hostname:-}"; CFT_LOCAL="${CFG_cloudflare_local_port:-18446}"; CFT_PATH="${CFG_cloudflare_path:-/$(derive ws:)}"
   CFT=false; [ -n "$CFT_HOST" ] && [ "${CFG_cloudflare_enabled:-true}" != false ] && CFT=true
@@ -117,7 +117,6 @@ load_conf(){
   else
     [ -n "$PUBLIC_KEY" ] || die "$CONF: [auth] public_key is missing (run: xray-vpn sync)"
   fi
-  LAN_PORT="$PORT"
 }
 is_server(){ [ -n "${PRIVATE_KEY:-}" ]; }
 client_toml(){ # the subset a client needs (defaults omitted)
@@ -141,25 +140,24 @@ sync_conf(){
   mv "$CONF.tmp" "$CONF"; chmod 600 "$CONF"; echo "settings synced from $ssh_host -> $CONF"; }
 
 # ---------- client ----------
-is_loaded(){ launchctl print "gui/$UID_/$LABEL" >/dev/null 2>&1; }
+is_loaded(){ launchctl print "gui/$UID_/${1:-$LABEL}" >/dev/null 2>&1; }
 connected(){ is_loaded && [ -f "$STATE" ]; }
 decoy_cn(){ local sni="${3:-$SNI}"; echo | perl -e 'alarm 3; exec @ARGV' /usr/bin/openssl s_client -connect "$1:$2" -servername "$sni" 2>/dev/null | /usr/bin/openssl x509 -noout -subject 2>/dev/null | sed 's/.*CN *= *//'; }
-at_home(){ [ -n "$LAN_HOST" ] && /usr/bin/nc -z -G 2 "$LAN_HOST" "$LAN_PORT" 2>/dev/null && [ "$(decoy_cn "$LAN_HOST" "$LAN_PORT")" = "$SNI" ]; }
+at_home(){ [ -n "$LAN_HOST" ] && /usr/bin/nc -z -G 2 "$LAN_HOST" "$PORT" 2>/dev/null && [ "$(decoy_cn "$LAN_HOST" "$PORT")" = "$SNI" ]; }
 direct_ok(){ [ "$DIRECT" = true ] && /usr/bin/nc -z -G 3 "$HOST" "$PUBLIC_PORT" 2>/dev/null && [ "$(decoy_cn "$HOST" "$PUBLIC_PORT")" = "$SNI" ]; }
-cf_addr(){ local cn ip; cn=$(decoy_cn "$CFT_HOST" 443 "$CFT_HOST"); if [ "$cn" = "$CFT_HOST" ] || [ "${cn#\*.}" = "${CFT_HOST#*.}" ]; then echo "$CFT_HOST"; else ip=$(dig +time=2 +tries=1 +short "$CFT_HOST" @1.1.1.1 2>/dev/null | grep -E '^[0-9]+\.' | head -1); echo "${ip:-104.21.89.70}"; fi; }
 active_service(){ local iface svc=""; iface=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
   [ -n "$iface" ] && svc=$(networksetup -listnetworkserviceorder | awk -v d="$iface" '/^\([0-9]+\) /{n=$0; sub(/^\([0-9]+\) /,"",n)} index($0,"Device: " d ")"){print n; exit}')
   echo "${svc:-Wi-Fi}"; }
 ZOOM_CIDRS="3.7.35.0/25 3.235.82.0/23 3.235.96.26/31 3.235.96.158/31 15.220.80.0/24 15.220.81.0/25 18.254.23.128/25 18.254.61.0/25 20.203.158.80/28 20.203.190.192/26 52.61.100.128/25 64.211.144.0/24 64.224.32.0/19 69.174.110.0/23 101.36.167.0/24 101.36.170.0/23 103.122.166.0/23 111.33.115.0/25 111.33.181.0/25 115.110.154.192/26 115.114.56.192/26 115.114.115.0/26 115.114.131.0/26 121.244.146.0/27 134.224.0.0/16 137.66.128.0/17 144.195.0.0/16 147.124.96.0/19 149.137.0.0/17 156.45.0.0/17 159.124.0.0/16 160.1.56.128/25 161.199.136.0/22 162.12.232.0/22 162.255.36.0/22 166.108.64.0/18 168.140.0.0/17 170.114.0.0/16 173.231.80.0/20 192.204.12.0/23 198.251.128.0/17 203.200.219.128/27 204.80.104.0/21 206.247.0.0/16 221.122.63.0/24 221.122.64.0/24 221.122.88.64/27 221.122.88.128/25 221.122.89.128/25 221.123.139.192/27 2407:30c0::/32"
 zoom_pf_on(){ # client Macs only: refuse DIRECT Zoom media (to Zoom's published ranges) so Zoom falls back to the HTTPS proxy -> tunnel at once
-  ! is_server && sudo -n true 2>/dev/null || return 0
-  sudo -n pfctl -a com.apple/xray-vpn -f - >/dev/null 2>&1 <<PF
+  ! is_server && sudo -n /sbin/pfctl -s info >/dev/null 2>&1 || return 0
+  sudo -n /sbin/pfctl -a com.apple/xray-vpn -f - >/dev/null 2>&1 <<PF
 table <zoom_mmr> const { $ZOOM_CIDRS }
 block return out quick proto { tcp, udp } from any to <zoom_mmr> port { 443, 3478, 3479, 8801:8810 }
 PF
-  sudo -n pfctl -e >/dev/null 2>&1; return 0; }
-zoom_pf_is_on(){ sudo -n pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' && sudo -n pfctl -a com.apple/xray-vpn -sr 2>/dev/null | grep -q '^block'; }
-zoom_pf_off(){ sudo -n true 2>/dev/null && sudo -n pfctl -a com.apple/xray-vpn -F all >/dev/null 2>&1 || true; }
+  sudo -n /sbin/pfctl -e >/dev/null 2>&1; return 0; }
+zoom_pf_is_on(){ sudo -n /sbin/pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' && sudo -n /sbin/pfctl -a com.apple/xray-vpn -sr 2>/dev/null | grep -q '^block'; }
+zoom_pf_off(){ sudo -n /sbin/pfctl -a com.apple/xray-vpn -F all >/dev/null 2>&1 || true; }
 proxy_on(){ # SOCKS for most apps + HTTP/HTTPS for apps that only honour web proxies (Zoom documents HTTPS proxies only)
   local svc; svc=$(active_service)
   networksetup -setsocksfirewallproxy "$svc" 127.0.0.1 "$SOCKS_PORT" && networksetup -setsocksfirewallproxystate "$svc" on \
@@ -167,21 +165,16 @@ proxy_on(){ # SOCKS for most apps + HTTP/HTTPS for apps that only honour web pro
   && networksetup -setsecurewebproxy "$svc" 127.0.0.1 "$HTTP_PORT" && networksetup -setsecurewebproxystate "$svc" on \
   && networksetup -setproxybypassdomains "$svc" 127.0.0.1 localhost ::1 "*.local" 169.254/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 "*.ts.net" "*.nclwifi.com" nclwifi.com captive.apple.com \
   && zoom_pf_on; }
-proxy_off(){ local svc r=1; zoom_pf_off
-  while IFS= read -r svc; do
-    [ -n "$svc" ] || continue
-    networksetup -getsocksfirewallproxy "$svc" 2>/dev/null | grep -q '^Enabled: Yes' && { networksetup -setsocksfirewallproxystate "$svc" off 2>/dev/null; r=0; }
-    networksetup -getwebproxy "$svc" 2>/dev/null | grep -q '^Enabled: Yes' && { networksetup -setwebproxystate "$svc" off 2>/dev/null; r=0; }
-    networksetup -getsecurewebproxy "$svc" 2>/dev/null | grep -q '^Enabled: Yes' && { networksetup -setsecurewebproxystate "$svc" off 2>/dev/null; r=0; }
-  done < <(networksetup -listallnetworkservices 2>/dev/null | awk 'NR>1 && !/^\*/')
-  return $r; }
+proxy_off(){ local svc k r=1; zoom_pf_off
+  while IFS= read -r svc; do for k in socksfirewall web secureweb; do networksetup "-get${k}proxy" "$svc" 2>/dev/null | grep -q '^Enabled: Yes' && { networksetup "-set${k}proxystate" "$svc" off 2>/dev/null; r=0; }; done
+  done < <(networksetup -listallnetworkservices 2>/dev/null | awk 'NR>1 && NF && !/^\*/'); return $r; }
 proxy_is_on(){ networksetup -getsocksfirewallproxy "$(active_service)" | grep -q '^Enabled: Yes'; }
 exit_ip(){
   local t="${1:-12}" ip
   ip=$(curl -4 -s --max-time "$t" --socks5-hostname "127.0.0.1:$SOCKS_PORT" https://api.ipify.org | tr -d '[:space:]')
   [ -n "$ip" ] || ip=$(curl -4 -s --max-time "$t" --socks5-hostname "127.0.0.1:$SOCKS_PORT" https://checkip.amazonaws.com | tr -d '[:space:]')
   echo "$ip"; }
-link_direct(){ echo "vless://${UUID}@${HOST:-$LAN_HOST}:${PUBLIC_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=${FP}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=%2F&type=tcp#home-direct"; }
+link_direct(){ echo "vless://${UUID}@${HOST}:${PUBLIC_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=${FP}&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&spx=%2F&type=tcp#home-direct"; }
 link_cloudflare(){ echo "vless://${UUID}@${CFT_HOST}:443?encryption=none&security=tls&sni=${CFT_HOST}&fp=${FP}&type=ws&host=${CFT_HOST}&path=$(urlenc "$CFT_PATH")#home-cloudflare"; }
 link_pick(){ local w="${1:-}"; [ -n "$w" ] || { [ "$CFT" = true ] && w=cloudflare || w=direct; }
   case "$w" in direct|home) [ "$DIRECT" = true ] || die "the direct path is off (xray-vpn server direct on <host>)"; link_direct;; cloudflare|cf) [ "$CFT" = true ] || die "the Cloudflare path is off (xray-vpn server cloudflare on)"; link_cloudflare;; *) die "usage: xray-vpn qr [cloudflare|direct]";; esac; }
@@ -196,13 +189,11 @@ write_client(){ # $1 address  $2 port  $3 reality|ws
   "inbounds": [
     {"tag": "socks", "listen": "127.0.0.1", "port": $SOCKS_PORT, "protocol": "socks", "settings": {"udp": true},
      "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}},
-    {"tag": "http", "listen": "127.0.0.1", "port": $HTTP_PORT, "protocol": "http",
-     "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}}
+    {"tag": "http", "listen": "127.0.0.1", "port": $HTTP_PORT, "protocol": "http"}
   ],
   "outbounds": [
     {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "$1", "port": $2, "users": $users}]}, "streamSettings": $stream},
-    {"tag": "direct", "protocol": "freedom"},
-    {"tag": "block", "protocol": "blackhole"}
+    {"tag": "direct", "protocol": "freedom"}
   ],
   "routing": {"domainStrategy": "AsIs", "rules": [
     {"type": "field", "domain": ["domain:ts.net", "domain:local", "domain:nclwifi.com", "full:captive.apple.com"], "outboundTag": "direct"},
@@ -222,11 +213,10 @@ write_plist(){ mkdir -p "$(dirname "$PLIST")"; cat > "$PLIST" <<PL
 </dict></plist>
 PL
 }
-stop_client(){ if is_loaded; then launchctl bootout "gui/$UID_/$LABEL" 2>/dev/null; for _ in $(seq 1 25); do is_loaded || break; sleep 0.2; done; is_loaded && launchctl bootout "gui/$UID_/$LABEL" 2>/dev/null; fi; }
+stop_client(){ local l="${1:-$LABEL}"; if is_loaded "$l"; then launchctl bootout "gui/$UID_/$l" 2>/dev/null; for _ in $(seq 1 25); do is_loaded "$l" || break; sleep 0.2; done; is_loaded "$l" && launchctl bootout "gui/$UID_/$l" 2>/dev/null; fi; }
 start_client(){ # $1 addr $2 port $3 kind $4 where -> 0 when traffic flows
   write_client "$1" "$2" "$3"; write_plist; stop_client
-  for _ in $(seq 1 10); do [ -z "$(lsof -nP -iTCP:"$SOCKS_PORT" -sTCP:LISTEN -t 2>/dev/null)" ] && break; sleep 0.2; done
-  local sq; sq=$(lsof -nP -iTCP:"$SOCKS_PORT" -sTCP:LISTEN -t 2>/dev/null | head -1)
+  local sq=""; for _ in $(seq 1 10); do sq=$(lsof -nP -iTCP:"$SOCKS_PORT" -sTCP:LISTEN -t 2>/dev/null | head -1); [ -z "$sq" ] && break; sleep 0.2; done
   [ -z "$sq" ] || { rm -f "$PLIST" "$STATE" "$CLIENT"; die "port $SOCKS_PORT is already used by pid $sq ($(ps -o comm= -p "$sq" 2>/dev/null)); stop it, then retry"; }
   launchctl bootstrap "gui/$UID_" "$PLIST" 2>/dev/null || { rm -f "$PLIST" "$STATE" "$CLIENT"; die "could not start the client (launchd refused; wait a few seconds and retry)"; }
   for _ in 1 2 3 4 5 6 7 8 9 10; do /usr/bin/nc -z -G 1 127.0.0.1 "$SOCKS_PORT" 2>/dev/null && break; sleep 0.5; done
@@ -246,7 +236,7 @@ client_status(){
     echo "  connection  : $(cat "$STATE"), since $since"
     ip=$(where_ip "$SOCKS_PORT"); echo "  exit IP     : ${ip:-no reply through the VPN; the server may be down (check: xray-vpn server)}   (what websites see)"
     if proxy_is_on; then echo "  apps        : all apps are routed through the VPN (system proxy -> SOCKS5 127.0.0.1:$SOCKS_PORT, HTTP 127.0.0.1:$HTTP_PORT)"
-      if ! is_server && sudo -n true 2>/dev/null; then if zoom_pf_is_on; then echo "  Zoom        : media forced through the VPN (direct Zoom blocked)"; else echo "  Zoom        : media may go direct (lost after a reboot)   (to re-apply: xray-vpn proxy on)"; fi; fi
+      if ! is_server && sudo -n /sbin/pfctl -s info >/dev/null 2>&1; then if zoom_pf_is_on; then echo "  Zoom        : media forced through the VPN (direct Zoom blocked)"; else echo "  Zoom        : media may go direct (lost after a reboot)   (to re-apply: xray-vpn proxy on)"; fi; fi
     else echo "  apps        : NOT routed; only programs pointed at SOCKS5 127.0.0.1:$SOCKS_PORT or HTTP 127.0.0.1:$HTTP_PORT use the VPN   (route all: xray-vpn proxy on)"; fi
   else
     echo "VPN is OFF: this Mac uses the internet directly.                              (to connect: xray-vpn on)"
@@ -267,7 +257,17 @@ server_block(){ # the server's own status, locally or over ssh
   if [ -n "$out" ]; then echo "$out"
   else echo "Home server ($SERVER_SSH)"; echo "  not reachable over ssh from this network — normal away from home; the VPN itself does not need it."; fi; }
 # ---------- server ----------
-can_sudo(){ sudo -n true 2>/dev/null || { [ -t 0 ] && sudo true 2>/dev/null; }; }
+can_sudo(){ sudo -n /usr/bin/pmset -g >/dev/null 2>&1 || { [ -t 0 ] && sudo true; }; }
+sudoers_allow(){ # passwordless sudo for pfctl (Zoom block), pmset (server sleep), socketfilterfw (server firewall)
+  local SF=/etc/sudoers.d/xray-vpn RULE='%admin ALL = (ALL) NOPASSWD: /sbin/pfctl, /usr/bin/pmset, /usr/libexec/ApplicationFirewall/socketfilterfw' T
+  if [ -f "$SF" ] && sudo -n /sbin/pfctl -s info >/dev/null 2>&1 && sudo -n /usr/bin/pmset -g >/dev/null 2>&1; then ok "passwordless sudo ready ($SF)"; return 0; fi
+  if sudo -n true 2>/dev/null || { [ -t 0 ] && sudo true; }; then
+    T=$(mktemp); echo "$RULE" > "$T"
+    if /usr/sbin/visudo -cf "$T" >/dev/null 2>&1 && sudo -n mkdir -p /etc/sudoers.d && sudo -n cp "$T" "$SF" && sudo -n chown root:wheel "$SF" && sudo -n chmod 440 "$SF"; then
+      ok "passwordless sudo configured ($SF)"
+    else bad "could not install $SF"; fi
+    rm -f "$T"
+  else info "sudoers: run once with sudo:  echo '$RULE' | sudo tee $SF >/dev/null && sudo chmod 440 $SF"; fi; }
 realbin(){ grep -o "$BREW/Cellar/xray/[^\" ]*/libexec/xray" "$BREW/opt/xray/bin/xray" 2>/dev/null | head -1; }
 fw_allow(){ # the macOS application firewall must allow the REAL xray binary (the brew wrapper is a shell script)
   local RB FW=/usr/libexec/ApplicationFirewall/socketfilterfw; RB=$(realbin)
@@ -275,45 +275,35 @@ fw_allow(){ # the macOS application firewall must allow the REAL xray binary (th
     if can_sudo; then sudo -n $FW --add "$RB" >/dev/null 2>&1; sudo -n $FW --unblockapp "$RB" >/dev/null 2>&1 && ok "firewall allows $RB"
     else info "firewall: run once with sudo:  sudo $FW --add $RB && sudo $FW --unblockapp $RB"; fi
   else bad "Xray-core binary not found under $BREW/Cellar/xray (brew install xray?)"; fi; }
-pmset_ac(){ local v; v=$(pmset -g custom 2>/dev/null | awk -v k="$1" '/^AC Power:/{a=1} a && $1==k{print $2; exit}'); [ -n "$v" ] || v=$(pmset -g 2>/dev/null | awk -v k="$1" '$1==k{print $2; exit}'); echo "$v"; }
-nosleep_on(){ # server Mac must stay awake (even on battery or if the lid closes) while the server is on
-  if [ ! -f "$PMSET_SAVED" ]; then
-    local s d; s=$(pmset_ac sleep); d=$(pmset_ac disksleep)
-    if nosleep_ok; then [ "${s:-0}" -gt 0 ] 2>/dev/null || s=10; [ "${d:-0}" -gt 0 ] 2>/dev/null || d=10
-    else [ "${s:-}" -ge 0 ] 2>/dev/null || s=10; [ "${d:-}" -ge 0 ] 2>/dev/null || d=10; fi
-    mkdir -p "$CFG_DIR"; echo "$s $d" > "$PMSET_SAVED"
-  fi
-  if can_sudo; then
-    sudo -n pmset -c sleep 0 disksleep 0 standby 0 tcpkeepalive 1 womp 1 >/dev/null 2>&1
-    sudo -n pmset -a disablesleep 1 >/dev/null 2>&1 && ok "sleep disabled while server is on (pmset disablesleep=1)"
-  else info "sleep: run once with sudo:  sudo pmset -c sleep 0 disksleep 0 && sudo pmset -a disablesleep 1"; fi; }
-nosleep_off(){
-  local s=10 d=10; [ -f "$PMSET_SAVED" ] && read -r s d < "$PMSET_SAVED" 2>/dev/null
-  [ "${s:-}" -ge 0 ] 2>/dev/null || s=10; [ "${d:-}" -ge 0 ] 2>/dev/null || d=10
-  if can_sudo; then
-    sudo -n pmset -c sleep "$s" disksleep "$d" >/dev/null 2>&1
-    sudo -n pmset -a disablesleep 0 >/dev/null 2>&1 && ok "normal sleep restored (pmset disablesleep=0, sleep=$s)"
-    rm -f "$PMSET_SAVED"
-  fi; }
-nosleep_ok(){ [ "$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2}')" = 1 ] && [ "$(pmset_ac sleep)" = 0 ]; }
+nosleep_ok(){ pmset -g 2>/dev/null | awk '$1=="SleepDisabled"{ok=($2==1)} $1=="sleep"{s=$2} END{exit !(ok && s==0)}'; }
+nosleep_on(){ if can_sudo; then sudo -n /usr/bin/pmset -c sleep 0 disksleep 0 standby 0 tcpkeepalive 1 womp 1 >/dev/null 2>&1; sudo -n /usr/bin/pmset -a disablesleep 1 >/dev/null 2>&1 && ok "sleep disabled while server is on (pmset disablesleep=1)"; else info "sleep: run once with sudo:  sudo pmset -c sleep 0 disksleep 0 && sudo pmset -a disablesleep 1"; fi; }
+nosleep_off(){ can_sudo && sudo -n /usr/bin/pmset -c sleep 10 disksleep 10 >/dev/null 2>&1 && sudo -n /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1 && ok "normal sleep restored (pmset disablesleep=0, sleep=10)" || true; }
 install_deps(){ # install [server]
-  local role="${1:-client}" pkgs="xray qrencode" pk self
+  local role="${1:-client}" pkgs="xray qrencode" pk self rc added=""
   [ "$role" = server ] && pkgs="$pkgs cloudflared"
+  python3 --version >/dev/null 2>&1 || pkgs="$pkgs python"
   command -v brew >/dev/null 2>&1 || die "Homebrew is required first: https://brew.sh"
   for pk in $pkgs; do
     if brew list --versions "$pk" >/dev/null 2>&1; then ok "$pk already installed ($(brew list --versions "$pk" | awk '{print $2}'))"
     else brew install "$pk" >/dev/null 2>&1 && ok "installed $pk" || bad "could not install $pk (brew install $pk)"; fi
   done
-  command -v python3 >/dev/null 2>&1 && ok "python3 present ($(python3 --version 2>&1 | awk '{print $2}'))" || bad "python3 missing (brew install python)"
+  python3 --version >/dev/null 2>&1 && ok "python3 present ($(python3 --version 2>&1 | awk '{print $2}'))" || bad "python3 missing (brew install python)"
   self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-  if [ "$self" != "$HOME/.local/bin/xray-vpn" ]; then mkdir -p "$HOME/.local/bin"; cp "$self" "$HOME/.local/bin/xray-vpn"; chmod +x "$HOME/.local/bin/xray-vpn"; ok "copied to ~/.local/bin/xray-vpn"; else ok "running from ~/.local/bin/xray-vpn"; fi
-  case ":$PATH:" in *":$HOME/.local/bin:"*) ok "$HOME/.local/bin is on your PATH";; *) info "add to your ~/.bash_profile (or ~/.bashrc):  export PATH=\"\$HOME/.local/bin:\$PATH\"";; esac
-  mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"
+  if [ -f "$self" ] && [ "$self" != "$HOME/.local/bin/xray-vpn" ]; then mkdir -p "$HOME/.local/bin"; cp "$self" "$HOME/.local/bin/xray-vpn"; chmod +x "$HOME/.local/bin/xray-vpn"; ok "copied to ~/.local/bin/xray-vpn"; else ok "running from ~/.local/bin/xray-vpn"; fi
+  for rc in "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc"; do
+    [ -f "$rc" ] || [ "$rc" != "$HOME/.bashrc" ] || continue
+    grep -qs '\.local/bin' "$rc" 2>/dev/null || { printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"; added="${added:+$added, }~/$(basename "$rc")"; }
+  done
+  [ -n "$added" ] && ok "added ~/.local/bin to PATH in $added"
+  case ":$PATH:" in *":$HOME/.local/bin:"*) ok "$HOME/.local/bin is on your PATH";; *) info "open a new terminal or run:  export PATH=\"\$HOME/.local/bin:\$PATH\"";; esac
+  mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"; sudoers_allow
   if [ "$role" = server ]; then
     fw_allow
+    /usr/bin/nc -z -G 1 127.0.0.1 22 2>/dev/null && ok "Remote Login (ssh) is on" || info "enable Remote Login (System Settings -> General -> Sharing -> Remote Login) so other Macs can run: xray-vpn sync"
     if [ -f "$CONF" ]; then ok "settings present: $CONF"; info "next:  xray-vpn server on"
     else info "next: create $CONF with  [auth] uuid, private_key  (xray uuid / xray x25519)  and  [cloudflare] api_token, hostname  — see: xray-vpn help more"; fi
   else
+    [ -f "$CONF" ] || sync_conf 2>/dev/null || true
     if [ -f "$CONF" ]; then ok "settings present: $CONF"; info "next:  xray-vpn on"; else info "next:  xray-vpn sync   (fetches the settings from the server over ssh), then  xray-vpn on"; fi
   fi
   exit $FAILED; }
@@ -345,17 +335,12 @@ JSON
 cf_api(){ curl -s --max-time 20 -H "Authorization: Bearer $CF_API" -H "Content-Type: application/json" "$@"; }
 cf_account(){ # the token may not be allowed to list accounts; the zone of the hostname also carries the account id
   local a h; a=$(cf_api "$CFB/accounts?per_page=1" | py 'r=d.get("result") or []; print(r[0]["id"] if r else "")'); [ -n "$a" ] && { echo "$a"; return; }
-  h="${CFT_HOST:-$HOST}"; while [ "$(echo "$h" | tr -cd . | wc -c | tr -d ' ')" -ge 1 ]; do a=$(cf_api "$CFB/zones?name=$h" | py 'r=d.get("result") or []; print((r[0].get("account") or {}).get("id","") if r else "")'); [ -n "$a" ] && { echo "$a"; return; }; h="${h#*.}"; done; }
-cf_zone(){ local h="$1" z; while [ "$(echo "$h" | tr -cd . | wc -c | tr -d ' ')" -ge 1 ]; do z=$(cf_api "$CFB/zones?name=$h" | py 'r=d.get("result") or []; print(r[0]["id"] if r else "")'); [ -n "$z" ] && { echo "$z"; return; }; h="${h#*.}"; done; }
-cf_tunnel_id(){ cf_api "$CFB/accounts/$1/cfd_tunnel?name=$TUNNEL_NAME&is_deleted=false" | py 'r=d.get("result") or []; print(r[0]["id"] if r else "")'; }
-cf_tunnel_create(){ cf_api -X POST "$CFB/accounts/$1/cfd_tunnel" --data "{\"name\":\"$TUNNEL_NAME\",\"config_src\":\"cloudflare\"}" | py 'print((d.get("result") or {}).get("id",""))'; }
-cf_tunnel_token(){ cf_api "$CFB/accounts/$1/cfd_tunnel/$2/token" | py 'print(d.get("result") or "")'; }
-cf_tunnel_status(){ cf_api "$CFB/accounts/$1/cfd_tunnel/$2" | py 'print((d.get("result") or {}).get("status","unknown"))'; }
+  h="${CFT_HOST:-$HOST}"; while [[ "$h" == *.* ]]; do a=$(cf_api "$CFB/zones?name=$h" | py 'r=d.get("result") or []; print((r[0].get("account") or {}).get("id","") if r else "")'); [ -n "$a" ] && { echo "$a"; return; }; h="${h#*.}"; done; }
+cf_zone(){ local h="$1" z; while [[ "$h" == *.* ]]; do z=$(cf_api "$CFB/zones?name=$h" | py 'r=d.get("result") or []; print(r[0]["id"] if r else "")'); [ -n "$z" ] && { echo "$z"; return; }; h="${h#*.}"; done; }
 cf_ids(){ # sets CF_ACC CF_TID (creates the tunnel if missing); returns 1 if the API is unusable
   CF_ACC=$(cf_account); [ -n "$CF_ACC" ] || { bad "cloudflare API not usable (api_token invalid or network down)"; return 1; }
-  CF_TID=$(cf_tunnel_id "$CF_ACC")
-  [ -n "$CF_TID" ] || { CF_TID=$(cf_tunnel_create "$CF_ACC"); [ -n "$CF_TID" ] && ok "cloudflare tunnel '$TUNNEL_NAME' created" || { bad "could not create the cloudflare tunnel '$TUNNEL_NAME'"; return 1; }; }; }
-cfd_loaded(){ launchctl print "gui/$UID_/$CFD_LABEL" >/dev/null 2>&1; }
+  CF_TID=$(cf_api "$CFB/accounts/$CF_ACC/cfd_tunnel?name=$TUNNEL_NAME&is_deleted=false" | py 'r=d.get("result") or []; print(r[0]["id"] if r else "")')
+  [ -n "$CF_TID" ] || { CF_TID=$(cf_api -X POST "$CFB/accounts/$CF_ACC/cfd_tunnel" --data "{\"name\":\"$TUNNEL_NAME\",\"config_src\":\"cloudflare\"}" | py 'print((d.get("result") or {}).get("id",""))'); [ -n "$CF_TID" ] && ok "cloudflare tunnel '$TUNNEL_NAME' created" || { bad "could not create the cloudflare tunnel '$TUNNEL_NAME'"; return 1; }; }; }
 cfd_plist_text(){ cat <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -368,11 +353,10 @@ cfd_plist_text(){ cat <<PL
 </dict></plist>
 PL
 }
-cfd_stop(){ if cfd_loaded; then launchctl bootout "gui/$UID_/$CFD_LABEL" 2>/dev/null; for _ in $(seq 1 25); do cfd_loaded || break; sleep 0.2; done; fi; }
 cf_apply(){ # tunnel exists, ingress + DNS match config.toml, connector running
-  if [ "$CFT" != true ]; then cfd_loaded && { cfd_stop; rm -f "$CFD_PLIST"; ok "cloudflared stopped (cloudflare path off)"; }; return 0; fi
+  if [ "$CFT" != true ]; then is_loaded "$CFD_LABEL" && { stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; ok "cloudflared stopped (cloudflare path off)"; }; return 0; fi
   [ -x "$CFD_BIN" ] || { bad "cloudflared is not installed (brew install cloudflared)"; return 1; }
-  if ! cf_ids; then cfd_loaded && info "keeping the running cloudflared connector"; return 1; fi
+  if ! cf_ids; then is_loaded "$CFD_LABEL" && info "keeping the running cloudflared connector"; return 1; fi
   local want="http://localhost:$CFT_LOCAL" cur z rec tok T
   cur=$(cf_api "$CFB/accounts/$CF_ACC/cfd_tunnel/$CF_TID/configurations" | py 'ing=((d.get("result") or {}).get("config") or {}).get("ingress") or []; print(next((i.get("service","") for i in ing if i.get("hostname")==sys.argv[1]),""))' "$CFT_HOST")
   if [ "$cur" = "$want" ]; then ok "cloudflare ingress: $CFT_HOST -> $want"
@@ -382,10 +366,10 @@ cf_apply(){ # tunnel exists, ingress + DNS match config.toml, connector running
   if [ "$rec" = "$CF_TID.cfargotunnel.com" ]; then ok "cloudflare dns: $CFT_HOST -> tunnel"
   elif [ -z "$rec" ]; then cf_api -X POST "$CFB/zones/$z/dns_records" --data "{\"type\":\"CNAME\",\"name\":\"$CFT_HOST\",\"content\":\"$CF_TID.cfargotunnel.com\",\"proxied\":true,\"ttl\":1}" | grep -q '"success":true' && ok "cloudflare dns created: $CFT_HOST -> tunnel" || bad "could not create the dns record for $CFT_HOST"
   else bad "dns $CFT_HOST points to '$rec', expected $CF_TID.cfargotunnel.com"; fi
-  tok=$(cf_tunnel_token "$CF_ACC" "$CF_TID"); [ -n "$tok" ] || { bad "could not fetch the tunnel connector token"; return 1; }
+  tok=$(cf_api "$CFB/accounts/$CF_ACC/cfd_tunnel/$CF_TID/token" | py 'print(d.get("result") or "")'); [ -n "$tok" ] || { bad "could not fetch the tunnel connector token"; return 1; }
   T=$(mktemp); cfd_plist_text "$tok" > "$T"
-  if cfd_loaded && [ -f "$CFD_PLIST" ] && cmp -s "$T" "$CFD_PLIST" && pgrep -x cloudflared >/dev/null; then rm -f "$T"; ok "cloudflared connector already running"; return 0; fi
-  mkdir -p "$(dirname "$CFD_PLIST")"; mv "$T" "$CFD_PLIST"; chmod 600 "$CFD_PLIST"; cfd_stop
+  if is_loaded "$CFD_LABEL" && [ -f "$CFD_PLIST" ] && cmp -s "$T" "$CFD_PLIST" && pgrep -x cloudflared >/dev/null; then rm -f "$T"; ok "cloudflared connector already running"; return 0; fi
+  mkdir -p "$(dirname "$CFD_PLIST")"; mv "$T" "$CFD_PLIST"; chmod 600 "$CFD_PLIST"; stop_client "$CFD_LABEL"
   launchctl bootstrap "gui/$UID_" "$CFD_PLIST" 2>/dev/null && ok "cloudflared connector started" || { bad "could not start cloudflared (launchd refused)"; return 1; }; }
 # --- DDNS for the optional direct path ([server] host)
 ddns(){ # [--force]
@@ -430,34 +414,21 @@ srv_publish(){ cf_apply; ddns_agent_apply; [ "$DIRECT" = true ] && { ddns --forc
 toml_edit(){ # toml_edit set SECTION KEY VALUE | toml_edit del SECTION KEY   (keeps comments; drops a section that becomes empty)
   python3 - "$CONF" "$@" <<'PY'
 import sys,re
-path,op,sec,key=sys.argv[1:5]; val=sys.argv[5] if len(sys.argv)>5 else None
-L=open(path).read().split("\n")
-start=None; end=len(L)
+p,op,sec,k,*v=sys.argv[1:]; L=open(p).read().splitlines(); s=None; e=len(L)
 for i,l in enumerate(L):
-    if re.match(r"\s*\[\s*%s\s*\]"%re.escape(sec), l): start=i
-    elif start is not None and re.match(r"\s*\[", l): end=i; break
-krx=re.compile(r'^(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|[^#\s]+)(\s*#.*)?$'%re.escape(key))
+    if re.match(rf"\s*\[\s*{re.escape(sec)}\s*\]",l): s=i
+    elif s is not None and re.match(r"\s*\[",l): e=i; break
+rx=re.compile(rf'^(\s*{re.escape(k)}\s*=\s*)("(?:[^"\\]|\\.)*"|[^#\s]+)(\s*#.*)?$')
 if op=="set":
-    if start is None:
-        while L and not L[-1].strip(): L.pop()
-        L += ["", "[%s]"%sec, "%s = %s"%(key,val)]
+    if s is None: L+=["",f"[{sec}]",f"{k} = {v[0]}"]
+    elif any(rx.match(l) for l in L[s+1:e]): L[s+1:e]=[rx.sub(lambda m:f"{m[1]}{v[0]}{m[3] or ''}",l) for l in L[s+1:e]]
     else:
-        for i in range(start+1,end):
-            m=krx.match(L[i])
-            if m: L[i]="%s%s%s"%(m.group(1),val,m.group(3) or ""); break
-        else:
-            j=end
-            while j>start+1 and not L[j-1].strip(): j-=1
-            L.insert(j, "%s = %s"%(key,val))
-elif op=="del" and start is not None:
-    L=[l for i,l in enumerate(L) if not (start<i<end and krx.match(l))]
-    end2=len(L)
-    for i in range(start+1,len(L)):
-        if re.match(r"\s*\[", L[i]): end2=i; break
-    if not any(re.match(r"\s*[A-Za-z0-9_]+\s*=", l) for l in L[start+1:end2]):
-        del L[start:end2]
-        while 0<start<len(L) and not L[start].strip() and not L[start-1].strip(): del L[start]
-open(path,"w").write("\n".join(L).rstrip("\n")+"\n")
+        while e>s+1 and not L[e-1].strip(): e-=1
+        L.insert(e,f"{k} = {v[0]}")
+elif op=="del" and s is not None:
+    S=[l for l in L[s+1:e] if not rx.match(l)]
+    L[s:e]=([L[s]]+S) if any(re.match(r"\s*\w+\s*=",l) for l in S) else []
+open(p,"w").write(re.sub(r"\n{3,}","\n\n","\n".join(L).strip())+"\n")
 PY
 }
 brew_xray_start(){ # `start` installs a login plist, `run` lasts one session
@@ -487,33 +458,28 @@ server(){
   case "${1:-status}" in
     cloudflare|direct) path_switch "$1" "${2:-}" "${3:-}"; exit $FAILED ;;
     on)  srv_apply; exit $FAILED ;;
-    off) brew services stop xray >/dev/null 2>&1 && echo "server: OFF (clients cannot connect until you run: xray-vpn server on)"; cfd_loaded && { cfd_stop; rm -f "$CFD_PLIST"; ok "cloudflared connector stopped"; }; nosleep_off ;;
+    off) brew services stop xray >/dev/null 2>&1 && echo "server: OFF (clients cannot connect until you run: xray-vpn server on)"; is_loaded "$CFD_LABEL" && { stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; ok "cloudflared connector stopped"; }; nosleep_off ;;
     status)
-      local S n; S=$(brew services info xray 2>/dev/null | awk '/Running/{print $2}'); n=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR>1' | wc -l | tr -d ' ')
+      local up=false; brew_xray_running && listening "$PORT" && up=true
       echo "Home server ($(hostname -s))"
-      if [ "$S" = true ] && [ "$n" -ge 1 ]; then echo "  Xray server : running (port $PORT, $(wc -l < "$SRV_ALOG" 2>/dev/null | tr -d ' ') connections so far)"; else echo "  Xray server : STOPPED   (to start: xray-vpn server on)"; fi
-      if [ "$CFT" = true ]; then cfd_loaded && pgrep -x cloudflared >/dev/null && echo "  Cloudflare  : online — https://$CFT_HOST (reachable from anywhere; no router setup needed)" || echo "  Cloudflare  : connector NOT running   (to repair: xray-vpn server on)"
+      if [ $up = true ]; then echo "  Xray server : running (port $PORT, $(wc -l < "$SRV_ALOG" 2>/dev/null | tr -d ' ') connections so far)"; else echo "  Xray server : STOPPED   (to start: xray-vpn server on)"; fi
+      if [ "$CFT" = true ]; then is_loaded "$CFD_LABEL" && pgrep -x cloudflared >/dev/null && echo "  Cloudflare  : online — https://$CFT_HOST (reachable from anywhere; no router setup needed)" || echo "  Cloudflare  : connector NOT running   (to repair: xray-vpn server on)"
       else echo "  Cloudflare  : off   (to enable: xray-vpn server cloudflare on)"; fi
       if [ "$DIRECT" = true ]; then echo "  Direct path : on — $HOST:$PUBLIC_PORT -> this Mac:$PORT (needs the router to forward $PUBLIC_PORT; DNS: $(tail -1 "$DDNS_LOG" 2>/dev/null | cut -d' ' -f2-))"; else echo "  Direct path : off   (optional; needs a router port forward; to enable: xray-vpn server direct on <host>)"; fi
-      if [ "$S" = true ] && [ "$n" -ge 1 ]; then nosleep_ok && echo "  Sleep       : disabled (stays awake even with the lid closed)" || echo "  Sleep       : NOT disabled   (to fix: xray-vpn server on)"; fi ;;
+      if [ $up = true ]; then nosleep_ok && echo "  Sleep       : disabled (stays awake even with the lid closed)" || echo "  Sleep       : NOT disabled   (to fix: xray-vpn server on)"; fi ;;
     log)  tail -n "${2:-30}" "$SRV_ELOG" ;;
     ddns) ddns "${2:-}" ;;
-    fix)
-      fw_allow; nosleep_on
-      srv_write_config; case $? in 0) ok "server config regenerated from $CONF";; 1) ok "server config already matches $CONF";; esac
-      brew_xray_start && sleep 2 && ok "server restarted" || bad "brew services restart xray failed"
-      cfd_loaded && { cfd_stop; rm -f "$CFD_PLIST"; }
-      srv_publish; exit $FAILED ;;
+    fix)  is_loaded "$CFD_LABEL" && { stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; }; srv_apply; exit $FAILED ;;
     test)
       "$XRAY_BIN" run -test -config "$SRV_CFG" >/dev/null 2>&1 && ok "server config valid" || bad "server config invalid: $("$XRAY_BIN" run -test -config "$SRV_CFG" 2>&1 | tail -1)"
-      [ "$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR>1' | wc -l | tr -d ' ')" -ge 1 ] && ok "listening on port $PORT" || bad "nothing listening on $PORT (xray-vpn server on)"
+      listening "$PORT" && ok "listening on port $PORT" || bad "nothing listening on $PORT (xray-vpn server on)"
       nosleep_ok && ok "sleep disabled on server (SleepDisabled=1)" || bad "server can still sleep (run: xray-vpn server on)"
       local CN IP DNS R H; CN=$(decoy_cn 127.0.0.1 "$PORT"); [ "$CN" = "$SNI" ] && ok "decoy shows $CN certificate" || bad "decoy certificate is '$CN', expected $SNI"
       srv_selftest
       if [ "$CFT" = true ]; then
-        cfd_loaded && pgrep -x cloudflared >/dev/null && ok "cloudflared connector running" || bad "cloudflared connector not running (xray-vpn server on)"
-        if cf_ids >/dev/null 2>&1; then H=$(cf_tunnel_status "$CF_ACC" "$CF_TID"); [ "$H" = healthy ] && ok "cloudflare reports the tunnel healthy" || bad "cloudflare reports tunnel status '$H'"; else bad "cloudflare API not usable (api_token?)"; fi
-        [ "$(lsof -nP -iTCP:"$CFT_LOCAL" -sTCP:LISTEN 2>/dev/null | awk 'NR>1' | wc -l | tr -d ' ')" -ge 1 ] && ok "cloudflare inbound listening on 127.0.0.1:$CFT_LOCAL" || bad "nothing listening on 127.0.0.1:$CFT_LOCAL"
+        is_loaded "$CFD_LABEL" && pgrep -x cloudflared >/dev/null && ok "cloudflared connector running" || bad "cloudflared connector not running (xray-vpn server on)"
+        if cf_ids >/dev/null 2>&1; then H=$(cf_api "$CFB/accounts/$CF_ACC/cfd_tunnel/$CF_TID" | py 'print((d.get("result") or {}).get("status","unknown"))'); [ "$H" = healthy ] && ok "cloudflare reports the tunnel healthy" || bad "cloudflare reports tunnel status '$H'"; else bad "cloudflare API not usable (api_token?)"; fi
+        listening "$CFT_LOCAL" && ok "cloudflare inbound listening on 127.0.0.1:$CFT_LOCAL" || bad "nothing listening on 127.0.0.1:$CFT_LOCAL"
         R=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$CFT_HOST/"); [ "$R" = 404 ] && ok "https://$CFT_HOST/ answers 404 from Cloudflare (what a censor sees)" || bad "https://$CFT_HOST/ returned '$R' (expected 404)"
         srv_selftest cloudflare
       fi
@@ -556,8 +522,8 @@ autostart(){ # [on|off]  whether the background services return at login
   rmdir "$CFG_DIR/agents" 2>/dev/null; login_agent_apply; echo "autostart: $1"; }
 services(){ # [on|off]  master switch for every background piece on this Mac
   local srv=false; is_server && brew_xray_running && srv=true
-  local ddns_on=false; launchctl print "gui/$UID_/$DDNS_LABEL" >/dev/null 2>&1 && ddns_on=true
-  local cfd_on=false; cfd_loaded && pgrep -x cloudflared >/dev/null && cfd_on=true
+  local ddns_on=false; is_loaded "$DDNS_LABEL" && ddns_on=true
+  local cfd_on=false; is_loaded "$CFD_LABEL" && pgrep -x cloudflared >/dev/null && cfd_on=true
   case "${1:-}" in
     "")
       echo "Background services on $(hostname -s)   (autostart: $([ -e "$AUTOSTART_OFF" ] && echo off || echo on))"
@@ -569,9 +535,9 @@ services(){ # [on|off]  master switch for every background piece on this Mac
     off) lock; : > "$SAVED"
       if is_loaded || [ -f "$STATE" ]; then echo client >> "$SAVED"; proxy_off && ok "apps back to direct"; stop_client; rm -f "$PLIST" "$STATE" "$CLIENT"; ok "client tunnel stopped"; fi
       if [ $srv = true ]; then echo server >> "$SAVED"; brew services stop xray >/dev/null 2>&1 && ok "xray server stopped"; nosleep_off; fi
-      cfd_loaded && { [ $srv = true ] || { echo server >> "$SAVED"; nosleep_off; }; cfd_stop; rm -f "$CFD_PLIST"; ok "cloudflared connector stopped"; }
-      [ $ddns_on = true ] && { launchctl bootout "gui/$UID_/$DDNS_LABEL" 2>/dev/null; rm -f "$DDNS_PLIST"; ok "ddns job stopped"; }
-      sort -u -o "$SAVED" "$SAVED"; [ -s "$SAVED" ] || { rm -f "$SAVED"; echo "nothing was running"; return 0; }
+      is_loaded "$CFD_LABEL" && { [ $srv = true ] || { echo server >> "$SAVED"; nosleep_off; }; stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; ok "cloudflared connector stopped"; }
+      [ $ddns_on = true ] && { stop_client "$DDNS_LABEL"; rm -f "$DDNS_PLIST"; ok "ddns job stopped"; }
+      [ -s "$SAVED" ] || { rm -f "$SAVED"; echo "nothing was running"; return 0; }
       echo "xray-vpn: background services OFF   (to restore: xray-vpn services on)" ;;
     on) [ -f "$SAVED" ] || die "nothing recorded by 'xray-vpn services off'. Use: xray-vpn on   /   xray-vpn server on"
       local items; items=$(cat "$SAVED"); rm -f "$SAVED"
@@ -598,11 +564,12 @@ case "$cmd" in
     lock; got=0
     for path in $paths; do
       case "$path" in
-        lan)        addr=$LAN_HOST; port=$LAN_PORT; kind=reality; where="home LAN $LAN_HOST:$LAN_PORT" ;;
+        lan)        addr=$LAN_HOST; port=$PORT; kind=reality; where="home LAN $LAN_HOST:$PORT" ;;
         direct)     addr=$HOST; port=$PUBLIC_PORT; kind=reality; where="direct $HOST:$PUBLIC_PORT" ;;
-        cloudflare) addr=$(cf_addr); port=443; kind=ws; where="Cloudflare Tunnel $CFT_HOST:443" ;;
+        cloudflare) addr=$CFT_HOST; port=443; kind=ws; where="Cloudflare Tunnel $CFT_HOST:443" ;;
       esac
       if start_client "$addr" "$port" "$kind" "$where"; then got=1; break; fi
+      if [ "$path" = cloudflare ] && [ -z "$(decoy_cn "$CFT_HOST" 443 "$CFT_HOST")" ] && start_client 104.21.89.70 443 ws "$where"; then got=1; break; fi
     done
     if [ $got = 1 ]; then
       if proxy_on; then ok "all apps now go through the tunnel"; else bad "could not set the system proxy (apps stay direct; SOCKS5 127.0.0.1:$SOCKS_PORT still works)"; fi
@@ -627,7 +594,7 @@ case "$cmd" in
   log)    tail -n "${1:-30}" "$LOG" 2>/dev/null || echo "no client log yet" ;;
   link)   [ "$CFT" = true ] && { echo "cloudflare (primary, no router needed):"; link_cloudflare; echo; }
           [ "$DIRECT" = true ] && { echo "direct (needs the router forward):"; link_direct; }; true ;;
-  qr)     L=$(link_pick "${1:-}") || exit 1; [ -n "$L" ] || exit 1; if command -v qrencode >/dev/null; then echo "$L" | qrencode -t ANSIUTF8; else echo "(brew install qrencode  for a QR code)"; fi; echo; echo "link (treat like a password):"; echo "$L" ;;
+  qr)     L=$(link_pick "${1:-}") || exit 1; if command -v qrencode >/dev/null; then echo "$L" | qrencode -t ANSIUTF8; else echo "(brew install qrencode  for a QR code)"; fi; echo; echo "link (treat like a password):"; echo "$L" ;;
   sync)   sync_conf ;;
   server) server "$@" ;;
   install) install_deps "${1:-client}" ;;
@@ -636,7 +603,7 @@ case "$cmd" in
   _login) # launchd runs this once at login while autostart is off; the network may still be coming up
     for _ in $(seq 1 15); do route -n get default >/dev/null 2>&1 && break; sleep 2; done
     if ! is_loaded && [ -f "$STATE" ]; then proxy_off; rm -f "$STATE" "$CLIENT" "$PLIST"; echo "$(date '+%F %T') login: tunnel did not return (autostart off), system proxy reset" >> "$LOG"; fi
-    if [ -f "$PMSET_SAVED" ] && ! brew_xray_running; then nosleep_off >/dev/null; fi ;;
+    ! brew_xray_running && nosleep_ok && nosleep_off >/dev/null ;;
   _client_toml) client_toml ;;
   help|-h|--help) if [ "${1:-}" = more ]; then awk 'NR>1 && !/^#/{exit} NR>1 && !/^# ---/{sub(/^# ?/,""); print}' "$0"
                   else awk 'NR>1 && (!/^#/ || /^# ---/){exit} NR>1{sub(/^# ?/,""); print}' "$0"; fi ;;
