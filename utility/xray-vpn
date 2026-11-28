@@ -229,21 +229,21 @@ client_status(){
   local ip since plan=""
   if connected; then
     since=$(stat -f %Sm -t '%H:%M' "$STATE" 2>/dev/null)
-    echo "VPN is ON: traffic from this Mac leaves through your home connection.        (to disconnect: xray-vpn off)"
+    echo "VPN: ON   (disconnect: xray-vpn off)"
     echo; echo "This Mac ($(hostname -s))"
-    echo "  connection  : $(cat "$STATE"), since $since"
-    ip=$(where_ip "$SOCKS_PORT"); echo "  exit IP     : ${ip:-no reply through the VPN; the server may be down (check: xray-vpn server)}   (what websites see)"
-    if proxy_is_on; then echo "  apps        : all apps are routed through the VPN (system proxy -> SOCKS5 127.0.0.1:$SOCKS_PORT, HTTP 127.0.0.1:$HTTP_PORT)"
-    else echo "  apps        : NOT routed; only programs pointed at SOCKS5 127.0.0.1:$SOCKS_PORT or HTTP 127.0.0.1:$HTTP_PORT use the VPN   (route all: xray-vpn proxy on)"; fi
+    echo "  tunnel      : $(cat "$STATE") (since $since)"
+    ip=$(where_ip "$SOCKS_PORT"); echo "  exit IP     : ${ip:-no reply (check: xray-vpn server)}"
+    if proxy_is_on; then echo "  apps        : routed (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT)"
+    else echo "  apps        : direct (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT · route all: xray-vpn proxy on)"; fi
   else
-    echo "VPN is OFF: this Mac uses the internet directly.                              (to connect: xray-vpn on)"
+    echo "VPN: OFF  (connect: xray-vpn on)"
     echo; echo "This Mac ($(hostname -s))"
-    echo "  connection  : none"
+    echo "  tunnel      : off"
     if is_server; then plan="this Mac is the home server"
-    elif at_home; then plan="home network (the server is on this LAN)"; [ "$CFT" = true ] && plan="$plan, then Cloudflare Tunnel if that fails"
-    else [ "$DIRECT" = true ] && direct_ok && plan="direct to $HOST:$PUBLIC_PORT"; [ "$CFT" = true ] && plan="${plan:+$plan, then }Cloudflare Tunnel ($CFT_HOST)"; [ -n "$plan" ] && plan="$plan — you are away from home"; fi
-    echo "  will use    : ${plan:-nothing is configured yet (run on the server: xray-vpn server cloudflare on; then here: xray-vpn sync)}"
-    ip=$(where_ip); echo "  public IP   : ${ip:-unknown (offline?)}   (your normal connection)"
+    elif at_home; then plan="home LAN"; [ "$CFT" = true ] && plan="$plan -> Cloudflare Tunnel"
+    else [ "$DIRECT" = true ] && direct_ok && plan="direct ($HOST:$PUBLIC_PORT)"; [ "$CFT" = true ] && plan="${plan:+$plan -> }Cloudflare Tunnel ($CFT_HOST)"; fi
+    echo "  next path   : ${plan:-not configured (run: xray-vpn sync)}"
+    ip=$(where_ip); echo "  public IP   : ${ip:-unknown (offline?)}"
   fi; }
 server_block(){ # the server's own status, locally or over ssh
   echo
@@ -252,7 +252,7 @@ server_block(){ # the server's own status, locally or over ssh
   # shellcheck disable=SC2088  # the tilde is expanded by the remote shell
   out=$(ssh -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=3 -o ServerAliveCountMax=1 "$SERVER_SSH" '~/.local/bin/xray-vpn server' 2>/dev/null)
   if [ -n "$out" ]; then echo "$out"
-  else echo "Home server ($SERVER_SSH)"; echo "  not reachable over ssh from this network — normal away from home; the VPN itself does not need it."; fi; }
+  else echo "Home server ($SERVER_SSH)"; echo "  status      : unreachable over ssh (normal away from home)"; fi; }
 # ---------- server ----------
 can_sudo(){ sudo -n /usr/bin/pmset -g >/dev/null 2>&1 || { [ -t 0 ] && sudo true; }; }
 sudoers_allow(){ # passwordless sudo for pfctl (Zoom block), pmset (server sleep), socketfilterfw (server firewall)
@@ -397,7 +397,7 @@ PL
 srv_selftest(){ # [cloudflare]  default: loopback Reality
   local T CP R P label tries=1 cfg; T=$(mktemp -d)
   if [ "${1:-}" = cloudflare ]; then
-    cfg=$(printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":10897,"protocol":"socks"}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"%s","port":443,"users":[{"id":"%s","encryption":"none"}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"%s","fingerprint":"%s"},"wsSettings":{"path":"%s","host":"%s"}}}]}' "$CFT_HOST" "$UUID" "$CFT_HOST" "$FP" "$CFT_PATH" "$CFT_HOST"); P=10897; label="cloudflare path (internet -> $CFT_HOST -> this Mac)"; tries=3
+    cfg=$(printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":10897,"protocol":"socks"}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"%s","port":443,"users":[{"id":"%s","encryption":"none"}]}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"%s","fingerprint":"%s"},"wsSettings":{"path":"%s","host":"%s"}}}]}' "$CFT_HOST" "$UUID" "$CFT_HOST" "$FP" "$CFT_PATH" "$CFT_HOST"); P=10897; label="cloudflare tunnel ($CFT_HOST)"; tries=3
   else
     cfg=$(printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":10899,"protocol":"socks"}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%s,"users":[{"id":"%s","encryption":"none","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"%s","fingerprint":"%s","publicKey":"%s","shortId":"%s","spiderX":"/"}}}]}' "$PORT" "$UUID" "$SNI" "$FP" "$PUBLIC_KEY" "$SHORT_ID"); P=10899; label="loopback tunnel"
   fi
@@ -432,7 +432,7 @@ brew_xray_start(){ # `start` installs a login plist, `run` lasts one session
   if [ -e "$AUTOSTART_OFF" ]; then brew services stop xray >/dev/null 2>&1; brew services run xray >/dev/null 2>&1
   else brew services restart xray >/dev/null 2>&1; fi; }
 brew_xray_running(){ [ "$(brew services info xray 2>/dev/null | awk '/Running/{print $2}')" = true ]; }
-srv_apply(){ fw_allow; nosleep_on; srv_write_config; case $? in 0) ok "server config regenerated from $CONF (backup: config.json.bak)";; 1) ok "server config already matches $CONF";; esac
+srv_apply(){ fw_allow; nosleep_on; srv_write_config; case $? in 0) ok "server config updated";; 1) ok "server config unchanged";; esac
   brew_xray_start || { bad "brew services restart xray failed"; return 1; }; sleep 2; echo "server: ON"; srv_publish; }
 path_switch(){ # $1 cloudflare|direct  $2 on|off  [$3 host]
   case "$1:$2" in
@@ -448,22 +448,21 @@ server(){
   if ! is_server; then
     # shellcheck disable=SC2088  # the tilde is expanded by the remote shell
     ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=1 "$SERVER_SSH" "~/.local/bin/xray-vpn server $*" 2>/tmp/xray-vpn-ssh.$$; local rc=$?
-    if [ $rc -eq 255 ]; then echo "xray-vpn: cannot reach the server Mac ($SERVER_SSH) over ssh: $(head -1 /tmp/xray-vpn-ssh.$$ | sed 's/^ssh: //' | cut -c1-80)" >&2
-      echo "          normal when you are away from home; the VPN itself does not need this. Server commands work from the home LAN or over Tailscale." >&2
+    if [ $rc -eq 255 ]; then echo "xray-vpn: cannot reach $SERVER_SSH over ssh (server commands require home LAN or Tailscale)" >&2
     else cat /tmp/xray-vpn-ssh.$$ >&2; fi; rm -f /tmp/xray-vpn-ssh.$$; exit $rc; fi
   case "${1:-status}" in on|off|fix|cloudflare|direct) lock ;; esac
   case "${1:-status}" in
     cloudflare|direct) path_switch "$1" "${2:-}" "${3:-}"; exit $FAILED ;;
     on)  srv_apply; exit $FAILED ;;
-    off) brew services stop xray >/dev/null 2>&1 && echo "server: OFF (clients cannot connect until you run: xray-vpn server on)"; is_loaded "$CFD_LABEL" && { stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; ok "cloudflared connector stopped"; }; nosleep_off ;;
+    off) brew services stop xray >/dev/null 2>&1 && echo "server: OFF  (start: xray-vpn server on)"; is_loaded "$CFD_LABEL" && { stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; ok "cloudflared connector stopped"; }; nosleep_off ;;
     status)
       local up=false; brew_xray_running && listening "$PORT" && up=true
       echo "Home server ($(hostname -s))"
-      if [ $up = true ]; then echo "  Xray server : running (port $PORT)"; else echo "  Xray server : STOPPED   (to start: xray-vpn server on)"; fi
-      if [ "$CFT" = true ]; then is_loaded "$CFD_LABEL" && pgrep -x cloudflared >/dev/null && echo "  Cloudflare  : online — https://$CFT_HOST (reachable from anywhere; no router setup needed)" || echo "  Cloudflare  : connector NOT running   (to repair: xray-vpn server on)"
-      else echo "  Cloudflare  : off   (to enable: xray-vpn server cloudflare on)"; fi
-      if [ "$DIRECT" = true ]; then echo "  Direct path : on — $HOST:$PUBLIC_PORT -> this Mac:$PORT (needs the router to forward $PUBLIC_PORT; DNS: $(tail -1 "$DDNS_LOG" 2>/dev/null | cut -d' ' -f2-))"; else echo "  Direct path : off   (optional; needs a router port forward; to enable: xray-vpn server direct on <host>)"; fi
-      if [ $up = true ] && ! nosleep_ok; then echo "  Sleep       : NOT configured   (to fix: xray-vpn server on)"; fi ;;
+      if [ $up = true ]; then echo "  xray        : running (port $PORT)"; else echo "  xray        : stopped (start: xray-vpn server on)"; fi
+      if [ "$CFT" = true ]; then is_loaded "$CFD_LABEL" && pgrep -x cloudflared >/dev/null && echo "  cloudflare  : online ($CFT_HOST)" || echo "  cloudflare  : connector stopped (fix: xray-vpn server on)"
+      else echo "  cloudflare  : off"; fi
+      if [ "$DIRECT" = true ]; then echo "  direct      : $HOST:$PUBLIC_PORT -> :$PORT"; else echo "  direct      : off"; fi
+      if [ $up = true ] && ! nosleep_ok; then echo "  sleep       : not configured (fix: xray-vpn server on)"; fi ;;
     log)  tail -n "${2:-30}" "$SRV_ELOG" ;;
     ddns) ddns "${2:-}" ;;
     fix)  is_loaded "$CFD_LABEL" && { stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; }; srv_apply; exit $FAILED ;;
@@ -475,9 +474,9 @@ server(){
       srv_selftest
       if [ "$CFT" = true ]; then
         is_loaded "$CFD_LABEL" && pgrep -x cloudflared >/dev/null && ok "cloudflared connector running" || bad "cloudflared connector not running (xray-vpn server on)"
-        if cf_ids >/dev/null 2>&1; then H=$(cf_api "$CFB/accounts/$CF_ACC/cfd_tunnel/$CF_TID" | py 'print((d.get("result") or {}).get("status","unknown"))'); [ "$H" = healthy ] && ok "cloudflare reports the tunnel healthy" || bad "cloudflare reports tunnel status '$H'"; else bad "cloudflare API not usable (api_token?)"; fi
+        if cf_ids >/dev/null 2>&1; then H=$(cf_api "$CFB/accounts/$CF_ACC/cfd_tunnel/$CF_TID" | py 'print((d.get("result") or {}).get("status","unknown"))'); [ "$H" = healthy ] && ok "cloudflare tunnel healthy" || bad "cloudflare tunnel status '$H'"; else bad "cloudflare API not usable (api_token?)"; fi
         listening "$CFT_LOCAL" && ok "cloudflare inbound listening on 127.0.0.1:$CFT_LOCAL" || bad "nothing listening on 127.0.0.1:$CFT_LOCAL"
-        R=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$CFT_HOST/"); [ "$R" = 404 ] && ok "https://$CFT_HOST/ answers 404 from Cloudflare (what a censor sees)" || bad "https://$CFT_HOST/ returned '$R' (expected 404)"
+        R=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$CFT_HOST/"); [ "$R" = 404 ] && ok "https://$CFT_HOST/ returns 404" || bad "https://$CFT_HOST/ returned '$R' (expected 404)"
         srv_selftest cloudflare
       fi
       if [ "$DIRECT" = true ]; then
@@ -500,14 +499,14 @@ login_agent_apply(){ # one-shot at login, only while autostart is off: a tunnel 
   <key>ProgramArguments</key><array><string>$HOME/.local/bin/xray-vpn</string><string>_login</string></array>
   <key>RunAtLoad</key><true/></dict></plist>
 PL
-    launchctl bootstrap "gui/$UID_" "$LOGIN_PLIST" 2>/dev/null; ok "login check installed (resets the proxy if the tunnel is not running; exits at once)"
+    launchctl bootstrap "gui/$UID_" "$LOGIN_PLIST" 2>/dev/null; ok "login proxy-reset check installed"
   else launchctl print "gui/$UID_/$LOGIN_LABEL" >/dev/null 2>&1 && launchctl bootout "gui/$UID_/$LOGIN_LABEL" 2>/dev/null
     [ -f "$LOGIN_PLIST" ] && { rm -f "$LOGIN_PLIST"; ok "login check removed"; }; fi; return 0; }
 autostart(){ # [on|off]  whether the background services return at login
   local cur=on; [ -e "$AUTOSTART_OFF" ] && cur=off
   case "${1:-}" in
-    "") if [ $cur = on ]; then echo "autostart: on    (services come back at login; to change: xray-vpn autostart off)"
-        else echo "autostart: off   (services end at logout or reboot; to change: xray-vpn autostart on)"; fi; return 0 ;;
+    "") if [ $cur = on ]; then echo "autostart: on   (change: xray-vpn autostart off)"
+        else echo "autostart: off  (change: xray-vpn autostart on)"; fi; return 0 ;;
     on|off) ;; *) die "usage: xray-vpn autostart [on|off]" ;;
   esac
   [ "$1" = "$cur" ] && { echo "autostart already $cur"; return 0; }
@@ -532,17 +531,17 @@ services(){ # [on|off]  master switch for every background piece on this Mac
       fi
       [ -f "$SAVED" ] && echo "  (stopped by: xray-vpn services off   to restore: xray-vpn services on)"; return 0 ;;
     off) lock; : > "$SAVED"
-      if is_loaded || [ -f "$STATE" ]; then echo client >> "$SAVED"; proxy_off && ok "apps back to direct"; stop_client; rm -f "$PLIST" "$STATE" "$CLIENT"; ok "client tunnel stopped"; fi
+      if is_loaded || [ -f "$STATE" ]; then echo client >> "$SAVED"; proxy_off && ok "system proxy off"; stop_client; rm -f "$PLIST" "$STATE" "$CLIENT"; ok "client tunnel stopped"; fi
       if [ $srv = true ]; then echo server >> "$SAVED"; brew services stop xray >/dev/null 2>&1 && ok "xray server stopped"; nosleep_off; fi
       is_loaded "$CFD_LABEL" && { [ $srv = true ] || { echo server >> "$SAVED"; nosleep_off; }; stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; ok "cloudflared connector stopped"; }
       [ $ddns_on = true ] && { stop_client "$DDNS_LABEL"; rm -f "$DDNS_PLIST"; ok "ddns job stopped"; }
       [ -s "$SAVED" ] || { rm -f "$SAVED"; echo "nothing was running"; return 0; }
-      echo "xray-vpn: background services OFF   (to restore: xray-vpn services on)" ;;
+      echo "services: OFF  (restore: xray-vpn services on)" ;;
     on) [ -f "$SAVED" ] || die "nothing recorded by 'xray-vpn services off'. Use: xray-vpn on   /   xray-vpn server on"
       local items; items=$(cat "$SAVED"); rm -f "$SAVED"
       case " $items " in *" server "*) "$0" server on || FAILED=1 ;; esac   # child processes take the lock themselves
       case " $items " in *" client "*) "$0" on || FAILED=1 ;; esac
-      [ $FAILED = 0 ] && echo "xray-vpn: background services restored"; return $FAILED ;;
+      [ $FAILED = 0 ] && echo "services: ON"; return $FAILED ;;
     *) die "usage: xray-vpn services [on|off]" ;;
   esac; }
 
@@ -571,25 +570,25 @@ case "$cmd" in
       if [ "$path" = cloudflare ] && [ -z "$(decoy_cn "$CFT_HOST" 443 "$CFT_HOST")" ] && start_client 104.21.89.70 443 ws "$where"; then got=1; break; fi
     done
     if [ $got = 1 ]; then
-      if proxy_on; then ok "all apps now go through the tunnel"; else bad "could not set the system proxy (apps stay direct; SOCKS5 127.0.0.1:$SOCKS_PORT still works)"; fi
-      echo "xray-vpn: CONNECTED   (to disconnect, run: xray-vpn off)"
-    else proxy_off; echo "xray-vpn: NOT connected (tried:$(for p in $paths; do printf ' %s' "$p"; done)).  Check the server with: xray-vpn server"; exit 1; fi ;;
+      if proxy_on; then ok "system proxy on (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT)"; else bad "could not set system proxy (SOCKS5 127.0.0.1:$SOCKS_PORT still works)"; fi
+      echo "VPN: ON   (disconnect: xray-vpn off)"
+    else proxy_off; echo "VPN: NOT connected (tried:$paths). Check: xray-vpn server"; exit 1; fi ;;
   off)
-    lock; proxy_off && ok "apps back to direct"
+    lock; proxy_off && ok "system proxy off"
     if is_loaded; then stop_client; ok "tunnel stopped"; fi
-    rm -f "$PLIST" "$STATE" "$CLIENT"; echo "xray-vpn: OFF" ;;
+    rm -f "$PLIST" "$STATE" "$CLIENT"; echo "VPN: OFF" ;;
   status) client_status; server_block ;;
   test)
     connected || die "not connected. First:  xray-vpn on"
     d=$(curl -4 -s --max-time 8 https://api.ipify.org); t=$(exit_ip 20)
-    [ -n "$t" ] && ok "exit IP via tunnel $t (direct: ${d:-none}$([ "$t" = "$d" ] && echo ', same because you are at home'))" || bad "no reply through the tunnel"
+    [ -n "$t" ] && ok "exit IP $t (direct: ${d:-none})" || bad "no reply through the tunnel"
     for h in example.com zoom.us; do c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --socks5-hostname "127.0.0.1:$SOCKS_PORT" "https://$h/"); case "$c" in 2*|3*) ok "https://$h -> $c";; *) bad "https://$h -> ${c:-no response}";; esac; done
-    bps=$(curl -o /dev/null -s -w '%{speed_download}' --max-time 60 --socks5-hostname "127.0.0.1:$SOCKS_PORT" 'https://speed.cloudflare.com/__down?bytes=20000000'); ok "download via tunnel $(awk -v b="${bps:-0}" 'BEGIN{printf "%.1f Mbit/s", b*8/1e6}')"
+    bps=$(curl -o /dev/null -s -w '%{speed_download}' --max-time 60 --socks5-hostname "127.0.0.1:$SOCKS_PORT" 'https://speed.cloudflare.com/__down?bytes=20000000'); ok "download $(awk -v b="${bps:-0}" 'BEGIN{printf "%.1f Mbit/s", b*8/1e6}')"
     if is_server; then last=$(tail -1 "$SRV_ALOG" 2>/dev/null | cut -c1-100); else last=$(ssh -o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=4 -o ServerAliveCountMax=1 "$SERVER_SSH" "tail -1 $SRV_ALOG" 2>/dev/null | cut -c1-100); fi
-    [ -n "$last" ] && ok "server saw: $last" || info "server log not readable from here (normal when away from home)"
-    if proxy_is_on; then ok "all apps routed through the tunnel"; else info "apps are NOT routed (to route them, run: xray-vpn proxy on)"; fi
+    [ -n "$last" ] && ok "server log: $last" || info "server log not reachable over ssh"
+    if proxy_is_on; then ok "system proxy on"; else info "system proxy off (enable: xray-vpn proxy on)"; fi
     exit $FAILED ;;
-  proxy) lock; case "${1:-}" in on) connected || die "not connected. First:  xray-vpn on"; proxy_on && ok "all apps now go through the tunnel";; off) proxy_off; ok "apps back to direct";; *) proxy_is_on && echo "apps: through the tunnel" || echo "apps: direct";; esac ;;
+  proxy) lock; case "${1:-}" in on) connected || die "not connected. First:  xray-vpn on"; proxy_on && ok "system proxy on";; off) proxy_off; ok "system proxy off";; *) proxy_is_on && echo "proxy: on" || echo "proxy: off";; esac ;;
   log)    tail -n "${1:-30}" "$LOG" 2>/dev/null || echo "no client log yet" ;;
   link)   [ "$CFT" = true ] && { echo "cloudflare (primary, no router needed):"; link_cloudflare; echo; }
           [ "$DIRECT" = true ] && { echo "direct (needs the router forward):"; link_direct; }; true ;;
