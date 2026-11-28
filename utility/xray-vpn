@@ -279,7 +279,8 @@ pmset_ac(){ local v; v=$(pmset -g custom 2>/dev/null | awk -v k="$1" '/^AC Power
 nosleep_on(){ # server Mac must stay awake (even on battery or if the lid closes) while the server is on
   if [ ! -f "$PMSET_SAVED" ]; then
     local s d; s=$(pmset_ac sleep); d=$(pmset_ac disksleep)
-    [ "${s:-0}" -gt 0 ] 2>/dev/null || s=10; [ "${d:-0}" -gt 0 ] 2>/dev/null || d=10
+    if nosleep_ok; then [ "${s:-0}" -gt 0 ] 2>/dev/null || s=10; [ "${d:-0}" -gt 0 ] 2>/dev/null || d=10
+    else [ "${s:-}" -ge 0 ] 2>/dev/null || s=10; [ "${d:-}" -ge 0 ] 2>/dev/null || d=10; fi
     mkdir -p "$CFG_DIR"; echo "$s $d" > "$PMSET_SAVED"
   fi
   if can_sudo; then
@@ -288,7 +289,7 @@ nosleep_on(){ # server Mac must stay awake (even on battery or if the lid closes
   else info "sleep: run once with sudo:  sudo pmset -c sleep 0 disksleep 0 && sudo pmset -a disablesleep 1"; fi; }
 nosleep_off(){
   local s=10 d=10; [ -f "$PMSET_SAVED" ] && read -r s d < "$PMSET_SAVED" 2>/dev/null
-  [ "${s:-0}" -gt 0 ] 2>/dev/null || s=10; [ "${d:-0}" -gt 0 ] 2>/dev/null || d=10
+  [ "${s:-}" -ge 0 ] 2>/dev/null || s=10; [ "${d:-}" -ge 0 ] 2>/dev/null || d=10
   if can_sudo; then
     sudo -n pmset -c sleep "$s" disksleep "$d" >/dev/null 2>&1
     sudo -n pmset -a disablesleep 0 >/dev/null 2>&1 && ok "normal sleep restored (pmset disablesleep=0, sleep=$s)"
@@ -420,7 +421,7 @@ srv_selftest(){ # [cloudflare]  default: loopback Reality
     cfg=$(printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":10899,"protocol":"socks"}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%s,"users":[{"id":"%s","encryption":"none","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"%s","fingerprint":"%s","publicKey":"%s","shortId":"%s","spiderX":"/"}}}]}' "$PORT" "$UUID" "$SNI" "$FP" "$PUBLIC_KEY" "$SHORT_ID"); P=10899; label="loopback tunnel"
   fi
   echo "$cfg" > "$T/c.json"; "$XRAY_BIN" run -config "$T/c.json" >"$T/log" 2>&1 & CP=$!
-  trap 'kill $CP 2>/dev/null; rm -rf "$T" "${LOCK:-}"; exit 130' INT TERM; sleep 2
+  trap 'kill $CP 2>/dev/null; rm -rf "$T"; exit 130' INT TERM; sleep 2
   R=""; while [ $tries -gt 0 ]; do R=$(curl -4 -s --max-time 25 --socks5-hostname 127.0.0.1:$P https://api.ipify.org); [ -n "$R" ] && break; tries=$((tries-1)); [ $tries -gt 0 ] && sleep 4; done
   kill $CP 2>/dev/null; wait $CP 2>/dev/null; rm -rf "$T"; trap 'exit 130' INT TERM
   if [ -n "$R" ]; then ok "$label works (exit IP $R)"; else bad "$label gives no response"; return 1; fi; }
@@ -635,7 +636,7 @@ case "$cmd" in
   _login) # launchd runs this once at login while autostart is off; the network may still be coming up
     for _ in $(seq 1 15); do route -n get default >/dev/null 2>&1 && break; sleep 2; done
     if ! is_loaded && [ -f "$STATE" ]; then proxy_off; rm -f "$STATE" "$CLIENT" "$PLIST"; echo "$(date '+%F %T') login: tunnel did not return (autostart off), system proxy reset" >> "$LOG"; fi
-    if is_server && ! brew_xray_running; then nosleep_off >/dev/null; fi ;;
+    if [ -f "$PMSET_SAVED" ] && ! brew_xray_running; then nosleep_off >/dev/null; fi ;;
   _client_toml) client_toml ;;
   help|-h|--help) if [ "${1:-}" = more ]; then awk 'NR>1 && !/^#/{exit} NR>1 && !/^# ---/{sub(/^# ?/,""); print}' "$0"
                   else awk 'NR>1 && (!/^#/ || /^# ---/){exit} NR>1{sub(/^# ?/,""); print}' "$0"; fi ;;
