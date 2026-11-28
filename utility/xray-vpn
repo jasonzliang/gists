@@ -239,7 +239,8 @@ client_status(){
     echo "VPN is OFF: this Mac uses the internet directly.                              (to connect: xray-vpn on)"
     echo; echo "This Mac ($(hostname -s))"
     echo "  connection  : none"
-    if at_home; then plan="home network (the server is on this LAN)"; [ "$CFT" = true ] && plan="$plan, then Cloudflare Tunnel if that fails"
+    if is_server; then plan="this Mac is the home server"
+    elif at_home; then plan="home network (the server is on this LAN)"; [ "$CFT" = true ] && plan="$plan, then Cloudflare Tunnel if that fails"
     else [ "$DIRECT" = true ] && direct_ok && plan="direct to $HOST:$PUBLIC_PORT"; [ "$CFT" = true ] && plan="${plan:+$plan, then }Cloudflare Tunnel ($CFT_HOST)"; [ -n "$plan" ] && plan="$plan — you are away from home"; fi
     echo "  will use    : ${plan:-nothing is configured yet (run on the server: xray-vpn server cloudflare on; then here: xray-vpn sync)}"
     ip=$(where_ip); echo "  public IP   : ${ip:-unknown (offline?)}   (your normal connection)"
@@ -458,11 +459,11 @@ server(){
     status)
       local up=false; brew_xray_running && listening "$PORT" && up=true
       echo "Home server ($(hostname -s))"
-      if [ $up = true ]; then echo "  Xray server : running (port $PORT, $(wc -l < "$SRV_ALOG" 2>/dev/null | tr -d ' ') connections so far)"; else echo "  Xray server : STOPPED   (to start: xray-vpn server on)"; fi
+      if [ $up = true ]; then echo "  Xray server : running (port $PORT)"; else echo "  Xray server : STOPPED   (to start: xray-vpn server on)"; fi
       if [ "$CFT" = true ]; then is_loaded "$CFD_LABEL" && pgrep -x cloudflared >/dev/null && echo "  Cloudflare  : online — https://$CFT_HOST (reachable from anywhere; no router setup needed)" || echo "  Cloudflare  : connector NOT running   (to repair: xray-vpn server on)"
       else echo "  Cloudflare  : off   (to enable: xray-vpn server cloudflare on)"; fi
       if [ "$DIRECT" = true ]; then echo "  Direct path : on — $HOST:$PUBLIC_PORT -> this Mac:$PORT (needs the router to forward $PUBLIC_PORT; DNS: $(tail -1 "$DDNS_LOG" 2>/dev/null | cut -d' ' -f2-))"; else echo "  Direct path : off   (optional; needs a router port forward; to enable: xray-vpn server direct on <host>)"; fi
-      if [ $up = true ]; then nosleep_ok && echo "  Sleep       : awake on AC power (sleeps normally on battery)" || echo "  Sleep       : NOT configured   (to fix: xray-vpn server on)"; fi ;;
+      if [ $up = true ] && ! nosleep_ok; then echo "  Sleep       : NOT configured   (to fix: xray-vpn server on)"; fi ;;
     log)  tail -n "${2:-30}" "$SRV_ELOG" ;;
     ddns) ddns "${2:-}" ;;
     fix)  is_loaded "$CFD_LABEL" && { stop_client "$CFD_LABEL"; rm -f "$CFD_PLIST"; }; srv_apply; exit $FAILED ;;
@@ -524,9 +525,11 @@ services(){ # [on|off]  master switch for every background piece on this Mac
     "")
       echo "Background services on $(hostname -s)   (autostart: $([ -e "$AUTOSTART_OFF" ] && echo off || echo on))"
       printf '  %-22s %s\n' "client tunnel" "$(connected && echo "running via $(cat "$STATE")" || echo stopped)"
-      is_server && printf '  %-22s %s\n' "xray server" "$([ $srv = true ] && echo running || echo stopped)"
-      printf '  %-22s %s\n' "cloudflared connector" "$([ $cfd_on = true ] && echo running || echo stopped)"
-      printf '  %-22s %s\n' "ddns job" "$([ $ddns_on = true ] && echo 'running (every 5 min)' || echo stopped)"
+      if is_server; then
+        printf '  %-22s %s\n' "xray server" "$([ $srv = true ] && echo running || echo stopped)"
+        printf '  %-22s %s\n' "cloudflared connector" "$([ $cfd_on = true ] && echo running || echo stopped)"
+        { [ "$DIRECT" = true ] || [ $ddns_on = true ]; } && printf '  %-22s %s\n' "ddns job" "$([ $ddns_on = true ] && echo 'running (every 5 min)' || echo stopped)"
+      fi
       [ -f "$SAVED" ] && echo "  (stopped by: xray-vpn services off   to restore: xray-vpn services on)"; return 0 ;;
     off) lock; : > "$SAVED"
       if is_loaded || [ -f "$STATE" ]; then echo client >> "$SAVED"; proxy_off && ok "apps back to direct"; stop_client; rm -f "$PLIST" "$STATE" "$CLIENT"; ok "client tunnel stopped"; fi
