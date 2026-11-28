@@ -68,7 +68,6 @@ lock(){ local i=0; mkdir -p "$CFG_DIR"
     i=$((i+1)); [ $i -gt 150 ] && die "another xray-vpn command is still running (lock: $LOCK)"; sleep 0.2
   done; echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT; trap 'exit 130' INT TERM; }
 listening(){ lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; }
-ts(){ local b; for b in /Applications/Tailscale.app/Contents/MacOS/Tailscale "$(command -v tailscale 2>/dev/null)"; do [ -x "$b" ] && { "$b" "$@"; return; }; done; return 127; }
 py(){ python3 -c "import sys,json
 d=json.load(sys.stdin)
 $1" "${@:2}" 2>/dev/null; }
@@ -156,7 +155,6 @@ table <zoom_mmr> const { $ZOOM_CIDRS }
 block return out quick proto { tcp, udp } from any to <zoom_mmr> port { 443, 3478, 3479, 8801:8810 }
 PF
   sudo -n /sbin/pfctl -e >/dev/null 2>&1; return 0; }
-zoom_pf_is_on(){ sudo -n /sbin/pfctl -s info 2>/dev/null | grep -q '^Status: Enabled' && sudo -n /sbin/pfctl -a com.apple/xray-vpn -sr 2>/dev/null | grep -q '^block'; }
 zoom_pf_off(){ sudo -n /sbin/pfctl -a com.apple/xray-vpn -F all >/dev/null 2>&1 || true; }
 proxy_on(){ # SOCKS for most apps + HTTP/HTTPS for apps that only honour web proxies (Zoom documents HTTPS proxies only)
   local svc; svc=$(active_service)
@@ -236,7 +234,6 @@ client_status(){
     echo "  connection  : $(cat "$STATE"), since $since"
     ip=$(where_ip "$SOCKS_PORT"); echo "  exit IP     : ${ip:-no reply through the VPN; the server may be down (check: xray-vpn server)}   (what websites see)"
     if proxy_is_on; then echo "  apps        : all apps are routed through the VPN (system proxy -> SOCKS5 127.0.0.1:$SOCKS_PORT, HTTP 127.0.0.1:$HTTP_PORT)"
-      if ! is_server && sudo -n /sbin/pfctl -s info >/dev/null 2>&1; then if zoom_pf_is_on; then echo "  Zoom        : media forced through the VPN (direct Zoom blocked)"; else echo "  Zoom        : media may go direct (lost after a reboot)   (to re-apply: xray-vpn proxy on)"; fi; fi
     else echo "  apps        : NOT routed; only programs pointed at SOCKS5 127.0.0.1:$SOCKS_PORT or HTTP 127.0.0.1:$HTTP_PORT use the VPN   (route all: xray-vpn proxy on)"; fi
   else
     echo "VPN is OFF: this Mac uses the internet directly.                              (to connect: xray-vpn on)"
@@ -246,8 +243,7 @@ client_status(){
     else [ "$DIRECT" = true ] && direct_ok && plan="direct to $HOST:$PUBLIC_PORT"; [ "$CFT" = true ] && plan="${plan:+$plan, then }Cloudflare Tunnel ($CFT_HOST)"; [ -n "$plan" ] && plan="$plan — you are away from home"; fi
     echo "  will use    : ${plan:-nothing is configured yet (run on the server: xray-vpn server cloudflare on; then here: xray-vpn sync)}"
     ip=$(where_ip); echo "  public IP   : ${ip:-unknown (offline?)}   (your normal connection)"
-  fi
-  if ts status >/dev/null 2>&1; then echo "  Tailscale   : running; not affected by this VPN"; fi; }
+  fi; }
 server_block(){ # the server's own status, locally or over ssh
   echo
   if is_server; then server status; return; fi
