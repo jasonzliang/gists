@@ -228,6 +228,9 @@ where_ip(){ # [proxy-port] -> "IP — org, city" via ipinfo (fallback: ip-api), 
   # shellcheck disable=SC2086
   [ -n "$r" ] || r=$(curl -4 -s --max-time "$t" $pfx http://ip-api.com/json 2>/dev/null | py 'ip=d.get("query",""); ip and print(ip, "—", (d.get("org") or d.get("isp","")).replace(" Inc","").replace(" LLC","").rstrip(",."), "/", d.get("city",""))')
   echo "$r"; }
+offline_hint(){ local u; u=$(ipconfig getpacket "$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')" 2>/dev/null | awk -F': ' '/captive_portal_url/{gsub(/\/capport$/,"",$2); print $2; exit}')
+  [ -n "$u" ] && echo "no internet (activate Wi-Fi at $u)" || echo "unknown (offline?)"; }
+can_ssh_server(){ at_home || ifconfig 2>/dev/null | grep -q 'inet 100\.'; }
 client_status(){
   local ip since plan=""
   if connected; then
@@ -235,7 +238,7 @@ client_status(){
     echo "VPN: ON   (disconnect: xray-vpn off)"
     echo; echo "This Mac ($(hostname -s))"
     echo "  tunnel      : $(cat "$STATE") (since $since)"
-    ip=$(where_ip "$SOCKS_PORT"); echo "  exit IP     : ${ip:-no reply (check: xray-vpn server)}"
+    ip=$(where_ip "$SOCKS_PORT"); echo "  exit IP     : ${ip:-no reply ($([ -n "$(where_ip)" ] && echo 'check: xray-vpn server' || offline_hint))}"
     if proxy_is_on; then echo "  apps        : routed (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT)"
     else echo "  apps        : direct (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT · route all: xray-vpn proxy on)"; fi
   else
@@ -246,13 +249,13 @@ client_status(){
     elif at_home; then plan="home LAN"; [ "$CFT" = true ] && plan="$plan -> Cloudflare Tunnel"
     else [ "$DIRECT" = true ] && direct_ok && plan="direct ($HOST:$PUBLIC_PORT)"; [ "$CFT" = true ] && plan="${plan:+$plan -> }Cloudflare Tunnel ($CFT_HOST)"; fi
     echo "  next path   : ${plan:-not configured (run: xray-vpn sync)}"
-    ip=$(where_ip); echo "  public IP   : ${ip:-unknown (offline?)}"
+    ip=$(where_ip); echo "  public IP   : ${ip:-$(offline_hint)}"
   fi; }
 server_block(){ # the server's own status, locally or over ssh (only when on home LAN or Tailscale)
   echo
   if is_server; then server status; return; fi
   local out=""
-  if at_home || ifconfig 2>/dev/null | grep -q 'inet 100\.'; then
+  if can_ssh_server; then
     # shellcheck disable=SC2088  # the tilde is expanded by the remote shell
     out=$(ssh -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=3 -o ServerAliveCountMax=1 "$SERVER_SSH" '~/.local/bin/xray-vpn server' 2>/dev/null)
   fi
@@ -572,12 +575,12 @@ case "$cmd" in
         cloudflare) addr=$CFT_HOST; port=443; kind=ws; where="Cloudflare Tunnel $CFT_HOST:443" ;;
       esac
       if start_client "$addr" "$port" "$kind" "$where"; then got=1; break; fi
-      if [ "$path" = cloudflare ] && [ -z "$(decoy_cn "$CFT_HOST" 443 "$CFT_HOST")" ] && start_client 104.21.89.70 443 ws "$where"; then got=1; break; fi
+      if [ "$path" = cloudflare ] && [ -z "$(decoy_cn "$CFT_HOST" 443 "$CFT_HOST")" ] && [ -n "$(decoy_cn 104.21.89.70 443 "$CFT_HOST")" ] && start_client 104.21.89.70 443 ws "$where"; then got=1; break; fi
     done
     if [ $got = 1 ]; then
       if proxy_on; then ok "system proxy on (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT)"; else bad "could not set system proxy (SOCKS5 127.0.0.1:$SOCKS_PORT still works)"; fi
       echo "VPN: ON   (disconnect: xray-vpn off)"
-    else proxy_off; echo "VPN: NOT connected (tried:$paths). Check: xray-vpn server"; exit 1; fi ;;
+    else proxy_off; echo "VPN: NOT connected (tried:$paths). $([ -n "$(where_ip)" ] && echo 'Check: xray-vpn server' || offline_hint)"; exit 1; fi ;;
   off)
     lock; proxy_off && ok "system proxy off"
     if is_loaded; then stop_client; ok "tunnel stopped"; fi
@@ -589,7 +592,7 @@ case "$cmd" in
     [ -n "$t" ] && ok "exit IP $t (direct: ${d:-none})" || bad "no reply through the tunnel"
     for h in example.com zoom.us; do c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --socks5-hostname "127.0.0.1:$SOCKS_PORT" "https://$h/"); case "$c" in 2*|3*) ok "https://$h -> $c";; *) bad "https://$h -> ${c:-no response}";; esac; done
     bps=$(curl -o /dev/null -s -w '%{speed_download}' --max-time 60 --socks5-hostname "127.0.0.1:$SOCKS_PORT" 'https://speed.cloudflare.com/__down?bytes=20000000'); ok "download $(awk -v b="${bps:-0}" 'BEGIN{printf "%.1f Mbit/s", b*8/1e6}')"
-    if is_server; then last=$(tail -1 "$SRV_ALOG" 2>/dev/null | cut -c1-100); else last=$(ssh -o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=4 -o ServerAliveCountMax=1 "$SERVER_SSH" "tail -1 $SRV_ALOG" 2>/dev/null | cut -c1-100); fi
+    last=""; if is_server; then last=$(tail -1 "$SRV_ALOG" 2>/dev/null | cut -c1-100); elif can_ssh_server; then last=$(ssh -o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=4 -o ServerAliveCountMax=1 "$SERVER_SSH" "tail -1 $SRV_ALOG" 2>/dev/null | cut -c1-100); fi
     [ -n "$last" ] && ok "server log: $last" || info "server log not reachable over ssh"
     if proxy_is_on; then ok "system proxy on"; else info "system proxy off (enable: xray-vpn proxy on)"; fi
     exit $FAILED ;;
