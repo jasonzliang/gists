@@ -142,7 +142,7 @@ sync_conf(){
 is_loaded(){ launchctl print "gui/$UID_/${1:-$LABEL}" >/dev/null 2>&1; }
 connected(){ is_loaded && [ -f "$STATE" ]; }
 decoy_cn(){ local sni="${3:-$SNI}"; echo | perl -e 'alarm 3; exec @ARGV' /usr/bin/openssl s_client -connect "$1:$2" -servername "$sni" 2>/dev/null | /usr/bin/openssl x509 -noout -subject 2>/dev/null | sed 's/.*CN *= *//'; }
-at_home(){ [ -n "$LAN_HOST" ] && /usr/bin/nc -z -G 2 "$LAN_HOST" "$PORT" 2>/dev/null && [ "$(decoy_cn "$LAN_HOST" "$PORT")" = "$SNI" ]; }
+at_home(){ local ip; ip=$(lan_ip); [ -n "$LAN_HOST" ] && [ "${ip%.*}" = "${LAN_HOST%.*}" ] && /usr/bin/nc -z -G 2 "$LAN_HOST" "$PORT" 2>/dev/null && [ "$(decoy_cn "$LAN_HOST" "$PORT")" = "$SNI" ]; }
 direct_ok(){ [ "$DIRECT" = true ] && /usr/bin/nc -z -G 3 "$HOST" "$PUBLIC_PORT" 2>/dev/null && [ "$(decoy_cn "$HOST" "$PUBLIC_PORT")" = "$SNI" ]; }
 active_service(){ local iface svc=""; iface=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
   [ -n "$iface" ] && svc=$(networksetup -listnetworkserviceorder | awk -v d="$iface" '/^\([0-9]+\) /{n=$0; sub(/^\([0-9]+\) /,"",n)} index($0,"Device: " d ")"){print n; exit}')
@@ -221,10 +221,13 @@ start_client(){ # $1 addr $2 port $3 kind $4 where -> 0 when traffic flows
   local ip=""; for _ in 1 2; do ip=$(exit_ip 15); [ -n "$ip" ] && break; sleep 1; done
   if [ -n "$ip" ]; then echo "$4" > "$STATE"; ok "tunnel up via $4"; ok "exit IP $ip"; return 0; fi
   stop_client; rm -f "$PLIST" "$STATE" "$CLIENT"; bad "no reply via $4"; return 1; }
-where_ip(){ # [proxy-port] -> "IP — org, city" via ipinfo, 4 s direct / 8 s tunnel budget
-  local pfx="" t=4; [ -n "${1:-}" ] && { pfx="--socks5-hostname 127.0.0.1:$1"; t=8; }
+where_ip(){ # [proxy-port] -> "IP — org, city" via ipinfo (fallback: ip-api), 4 s direct / 8 s tunnel budget
+  local pfx="" t=4 r; [ -n "${1:-}" ] && { pfx="--socks5-hostname 127.0.0.1:$1"; t=8; }
   # shellcheck disable=SC2086
-  curl -4 -s --max-time "$t" $pfx https://ipinfo.io/json 2>/dev/null | py 'o=d.get("org","").split(" ",1); print(d.get("ip",""), "—", (o[1] if len(o)>1 else o[0]).replace(" Inc","").replace(" LLC",""), "/", d.get("city",""))'; }
+  r=$(curl -4 -s --max-time "$t" $pfx https://ipinfo.io/json 2>/dev/null | py 'o=d.get("org","").split(" ",1); ip=d.get("ip",""); ip and print(ip, "—", (o[1] if len(o)>1 else o[0]).replace(" Inc","").replace(" LLC","").rstrip(",."), "/", d.get("city",""))')
+  # shellcheck disable=SC2086
+  [ -n "$r" ] || r=$(curl -4 -s --max-time "$t" $pfx http://ip-api.com/json 2>/dev/null | py 'ip=d.get("query",""); ip and print(ip, "—", (d.get("org") or d.get("isp","")).replace(" Inc","").replace(" LLC","").rstrip(",."), "/", d.get("city",""))')
+  echo "$r"; }
 client_status(){
   local ip since plan=""
   if connected; then
@@ -245,12 +248,14 @@ client_status(){
     echo "  next path   : ${plan:-not configured (run: xray-vpn sync)}"
     ip=$(where_ip); echo "  public IP   : ${ip:-unknown (offline?)}"
   fi; }
-server_block(){ # the server's own status, locally or over ssh
+server_block(){ # the server's own status, locally or over ssh (only when on home LAN or Tailscale)
   echo
   if is_server; then server status; return; fi
-  local out
-  # shellcheck disable=SC2088  # the tilde is expanded by the remote shell
-  out=$(ssh -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=3 -o ServerAliveCountMax=1 "$SERVER_SSH" '~/.local/bin/xray-vpn server' 2>/dev/null)
+  local out=""
+  if at_home || ifconfig 2>/dev/null | grep -q 'inet 100\.'; then
+    # shellcheck disable=SC2088  # the tilde is expanded by the remote shell
+    out=$(ssh -o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=3 -o ServerAliveCountMax=1 "$SERVER_SSH" '~/.local/bin/xray-vpn server' 2>/dev/null)
+  fi
   if [ -n "$out" ]; then echo "$out"
   else echo "Home server ($SERVER_SSH)"; echo "  status      : unreachable over ssh (normal away from home)"; fi; }
 # ---------- server ----------
