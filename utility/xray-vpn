@@ -156,13 +156,21 @@ block return out quick proto { tcp, udp } from any to <zoom_mmr> port { 443, 347
 PF
   sudo -n /sbin/pfctl -e >/dev/null 2>&1; return 0; }
 zoom_pf_off(){ sudo -n /sbin/pfctl -a com.apple/xray-vpn -F all >/dev/null 2>&1 || true; }
+tailscale_proxy_on(){ # macOS Tailscale.app (IPNExtension) ignores SCDynamicStore proxies unless UseSystemProxy=true in its app-group defaults
+  local gp="$HOME/Library/Group Containers/W5364U7YZB.group.io.tailscale.ipn.macos/Library/Preferences/W5364U7YZB.group.io.tailscale.ipn.macos.plist" p changed=0
+  [ -d /Applications/Tailscale.app ] || [ -f "$gp" ] || return 0
+  for p in "$gp" "$HOME/Library/Containers/io.tailscale.ipn.macos/Data/Library/Preferences/W5364U7YZB.group.io.tailscale.ipn.macos.plist" "$HOME/Library/Containers/io.tailscale.ipn.macos/Data/Library/Preferences/io.tailscale.ipn.macos.plist"; do
+    [ -d "$(dirname "$p")" ] || continue
+    [ "$(defaults read "$p" UseSystemProxy 2>/dev/null)" = 1 ] || { defaults write "$p" UseSystemProxy -bool true 2>/dev/null && changed=1; }
+  done
+  [ "$changed" = 1 ] && killall IPNExtension 2>/dev/null; return 0; }
 proxy_on(){ # SOCKS for most apps + HTTP/HTTPS for apps that only honour web proxies (Zoom documents HTTPS proxies only)
   local svc; svc=$(active_service)
   networksetup -setsocksfirewallproxy "$svc" 127.0.0.1 "$SOCKS_PORT" && networksetup -setsocksfirewallproxystate "$svc" on \
   && networksetup -setwebproxy "$svc" 127.0.0.1 "$HTTP_PORT" && networksetup -setwebproxystate "$svc" on \
   && networksetup -setsecurewebproxy "$svc" 127.0.0.1 "$HTTP_PORT" && networksetup -setsecurewebproxystate "$svc" on \
   && networksetup -setproxybypassdomains "$svc" 127.0.0.1 localhost ::1 "*.local" 169.254/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 "*.ts.net" "*.nclwifi.com" nclwifi.com captive.apple.com \
-  && zoom_pf_on; }
+  && zoom_pf_on && tailscale_proxy_on; }
 proxy_off(){ local svc k r=1; zoom_pf_off
   while IFS= read -r svc; do for k in socksfirewall web secureweb; do networksetup "-get${k}proxy" "$svc" 2>/dev/null | grep -q '^Enabled: Yes' && { networksetup "-set${k}proxystate" "$svc" off 2>/dev/null; r=0; }; done
   done < <(networksetup -listallnetworkservices 2>/dev/null | awk 'NR>1 && NF && !/^\*/'); return $r; }
