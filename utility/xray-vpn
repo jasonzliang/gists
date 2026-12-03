@@ -193,9 +193,9 @@ write_client(){ # $1 address  $2 port  $3 reality|ws
 {
   "log": {"loglevel": "warning", "access": "$ALOG", "error": "$LOG"},
   "inbounds": [
-    {"tag": "socks", "listen": "127.0.0.1", "port": $SOCKS_PORT, "protocol": "socks", "settings": {"udp": true},
+    {"tag": "socks", "listen": "0.0.0.0", "port": $SOCKS_PORT, "protocol": "socks", "settings": {"udp": true},
      "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}},
-    {"tag": "http", "listen": "127.0.0.1", "port": $HTTP_PORT, "protocol": "http"}
+    {"tag": "http", "listen": "0.0.0.0", "port": $HTTP_PORT, "protocol": "http"}
   ],
   "outbounds": [
     {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "$1", "port": $2, "users": $users}]}, "streamSettings": $stream},
@@ -221,7 +221,7 @@ PL
 }
 stop_client(){ local l="${1:-$LABEL}"; if is_loaded "$l"; then launchctl bootout "gui/$UID_/$l" 2>/dev/null; for _ in $(seq 1 25); do is_loaded "$l" || break; sleep 0.2; done; is_loaded "$l" && launchctl bootout "gui/$UID_/$l" 2>/dev/null; fi; }
 start_client(){ # $1 addr $2 port $3 kind $4 where -> 0 when traffic flows
-  write_client "$1" "$2" "$3"; write_plist; stop_client
+  write_client "$1" "$2" "$3"; write_plist; fw_allow >/dev/null 2>&1 || true; stop_client
   local sq=""; for _ in $(seq 1 10); do sq=$(lsof -nP -iTCP:"$SOCKS_PORT" -sTCP:LISTEN -t 2>/dev/null | head -1); [ -z "$sq" ] && break; sleep 0.2; done
   [ -z "$sq" ] || { rm -f "$PLIST" "$STATE" "$CLIENT"; die "port $SOCKS_PORT is already used by pid $sq ($(ps -o comm= -p "$sq" 2>/dev/null)); stop it, then retry"; }
   launchctl bootstrap "gui/$UID_" "$PLIST" 2>/dev/null || { rm -f "$PLIST" "$STATE" "$CLIENT"; die "could not start the client (launchd refused; wait a few seconds and retry)"; }
@@ -241,15 +241,15 @@ offline_hint(){ local u; u=$(ipconfig getpacket "$(route -n get default 2>/dev/n
 fail_hint(){ curl -4 -sI --max-time 3 https://api.ipify.org >/dev/null 2>&1 && echo "check: xray-vpn server" || offline_hint; }
 can_ssh_server(){ at_home || ifconfig 2>/dev/null | grep -q 'inet 100\.'; }
 client_status(){
-  local ip since plan=""
+  local ip since plan="" lip
   if connected; then
-    since=$(stat -f %Sm -t '%H:%M' "$STATE" 2>/dev/null)
+    since=$(stat -f %Sm -t '%H:%M' "$STATE" 2>/dev/null); lip=$(lan_ip)
     echo "VPN: ON   (disconnect: xray-vpn off)"
     echo; echo "This Mac ($(hostname -s))"
     echo "  tunnel      : $(cat "$STATE") (since $since)"
     ip=$(where_ip "$SOCKS_PORT"); echo "  exit IP     : ${ip:-no reply ($(fail_hint))}"
-    if proxy_is_on; then echo "  apps        : routed (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT)"
-    else echo "  apps        : direct (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT · route all: xray-vpn proxy on)"; fi
+    if proxy_is_on; then echo "  apps        : routed (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT${lip:+ · LAN $lip})"
+    else echo "  apps        : direct (SOCKS5 :$SOCKS_PORT, HTTP :$HTTP_PORT${lip:+ · LAN $lip} · route all: xray-vpn proxy on)"; fi
   else
     echo "VPN: OFF  (connect: xray-vpn on)"
     echo; echo "This Mac ($(hostname -s))"
