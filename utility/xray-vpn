@@ -199,11 +199,14 @@ write_client(){ # $1 address  $2 port  $3 reality|ws
   ],
   "outbounds": [
     {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "$1", "port": $2, "users": $users}]}, "streamSettings": $stream},
-    {"tag": "direct", "protocol": "freedom"}
+    {"tag": "direct", "protocol": "freedom"},
+    {"tag": "block", "protocol": "blackhole"}
   ],
   "routing": {"domainStrategy": "AsIs", "rules": [
     {"type": "field", "domain": ["domain:ts.net", "domain:local", "domain:nclwifi.com", "full:captive.apple.com"], "outboundTag": "direct"},
-    {"type": "field", "ip": ["geoip:private", "100.64.0.0/10"], "outboundTag": "direct"}
+    {"type": "field", "ip": ["geoip:private", "100.64.0.0/10"], "outboundTag": "direct"},
+    {"type": "field", "domain": ["full:connectivitycheck.platform.hicloud.com"], "outboundTag": "proxy"},
+    {"type": "field", "domain": ["domain:dbankcloud.com", "domain:dbankcloud.cn", "domain:dbankcloud.asia", "domain:dbankcloud.eu", "domain:dbankcloud.ru", "domain:dbankcdn.cn", "domain:dbankcdn.com", "domain:dt.hicloud.com", "domain:data.hicloud.com", "domain:hispace.hicloud.com", "domain:platform.hicloud.com", "domain:myhuaweicloud.com", "domain:amap.com", "domain:map.baidu.com", "domain:weathercn.com"], "outboundTag": "block"}
   ]}
 }
 JSON
